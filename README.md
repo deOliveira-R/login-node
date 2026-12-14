@@ -10,6 +10,12 @@ computation runs elsewhere (Colab runtimes, GCE workers).
 - `modules/` holds optional parts added on top (Tailscale, Rex server, job
   dispatcher, per-project setup). Nothing project-specific goes in `bootstrap.sh`.
 
+- `bin/job` submits a script from the node and records what happens to it:
+  `job submit [--backend colab|local] [--high-mem] SCRIPT`, `job ls`,
+  `job log ID`, `job watch`. Each run is a systemd user unit with its own
+  folder under `~/jobs/runs/`; every state change is one JSON line in
+  `~/jobs/events.jsonl`, the single place a person or an agent watches.
+  `modules/job.sh` installs it.
 - `gce/project-setup.sh` is the cloud side, run from a workstation: the
   firewall rules and the instance's dedicated service account.
 

@@ -53,7 +53,7 @@ log "Claude Code"
 command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
 
 log "directories"
-mkdir -p "$HOME/git" "$HOME/jobs/queue" "$HOME/jobs/logs" "$HOME/jobs/events"
+mkdir -p "$HOME/git" "$HOME/jobs/runs"
 
 log "done"
 df -h / | tail -1; free -h | sed -n 3p

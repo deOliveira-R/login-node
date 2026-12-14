@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""job: submit a script from the login node and follow what happens to it.
+
+    job submit [--name N] [--backend colab|local] [--high-mem] SCRIPT [ARGS...]
+    job ls                 the runs, newest last, with their latest state
+    job log ID             print a run's log
+    job watch              one line per event, as it happens (never exits)
+
+A run lives in ~/jobs/runs/ID/ (its script, log and meta.json). Every state
+change is one JSON line appended to ~/jobs/events.jsonl, so "something
+happened" has one place to look: `job watch` is `tail -F` on that file, and an
+agent session started on the node watches the same file to be woken.
+
+A run is a transient systemd user unit (job-ID), so it survives the terminal
+that submitted it and a dropped connection. The exit code recorded is the
+script's own: `colab run` returns it, and nothing is piped after it.
+"""
+import argparse, json, os, shutil, subprocess, sys, time
+from pathlib import Path
+
+JOBS = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs"))
+RUNS, EVENTS = JOBS / "runs", JOBS / "events.jsonl"
+
+
+def backend_command(meta: dict, script: Path) -> list[str]:
+    """The command that runs `script` on the backend the run asked for."""
+    if meta["backend"] == "local":
+        return [sys.executable, str(script), *meta["args"]]
+    command = ["colab", "run", "--timeout", "0", "--session", "job-" + meta["id"]]
+    if meta["high_mem"]:
+        command.append("--high-mem")
+    return [*command, str(script), *meta["args"]]
+
+
+def emit(meta: dict, state: str, **more) -> None:
+    """Append one event line; a single short write under O_APPEND is atomic."""
+    event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": meta["id"], "state": state,
+             "name": meta["name"], "backend": meta["backend"], "log": str(RUNS / meta["id"] / "log"), **more}
+    with open(EVENTS, "a") as stream:
+        stream.write(json.dumps(event) + "\n")
+
+
+def submit(options) -> None:
+    script = Path(options.script).resolve(strict=True)
+    name = options.name or script.stem
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + name
+    run = RUNS / run_id
+    run.mkdir(parents=True)
+    shutil.copy2(script, run / script.name)       # the run keeps the bytes it executed
+    meta = {"id": run_id, "name": name, "backend": options.backend, "high_mem": options.high_mem,
+            "script": script.name, "args": options.args, "submitted_from": str(script)}
+    (run / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
+    emit(meta, "submitted")                       # before the unit starts, so it precedes "started"
+    environment = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
+    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--unit", "job-" + run_id,
+                    "--setenv", "PATH=" + os.environ["PATH"], "--setenv", f"JOBS_DIR={JOBS}",
+                    sys.executable, str(Path(__file__).resolve()), "_run", run_id],
+                   check=True, env=environment)
+    print(run_id)
+
+
+def run(options) -> None:
+    """The unit's body: run the backend command, record its own exit code."""
+    directory = RUNS / options.id
+    meta = json.loads((directory / "meta.json").read_text())
+    emit(meta, "started")
+    began = time.monotonic()
+    with open(directory / "log", "ab") as log:
+        code = subprocess.run(backend_command(meta, directory / meta["script"]),
+                              stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+    emit(meta, "finished" if code == 0 else "failed", exit_code=code, seconds=round(time.monotonic() - began, 1))
+    sys.exit(code)
+
+
+def latest_states() -> dict[str, dict]:
+    states = {}
+    if EVENTS.exists():
+        for line in EVENTS.read_text().splitlines():
+            event = json.loads(line)
+            states[event["id"]] = event
+    return states
+
+
+def ls(options) -> None:
+    for run_id, event in latest_states().items():
+        detail = f"exit={event['exit_code']} {event['seconds']}s" if "exit_code" in event else ""
+        print(f"{run_id:40} {event['backend']:6} {event['state']:10} {detail}")
+
+
+def log(options) -> None:
+    sys.stdout.write((RUNS / options.id / "log").read_text(errors="replace"))
+
+
+def watch(options) -> None:
+    EVENTS.touch()
+    os.execvp("tail", ["tail", "-n", "0", "-F", str(EVENTS)])
+
+
+def main() -> None:
+    RUNS.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(prog="job", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    s = commands.add_parser("submit"); s.set_defaults(action=submit)
+    s.add_argument("--name"); s.add_argument("--backend", choices=("colab", "local"), default="colab")
+    s.add_argument("--high-mem", action="store_true"); s.add_argument("script"); s.add_argument("args", nargs=argparse.REMAINDER)
+    commands.add_parser("ls").set_defaults(action=ls)
+    l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("id")
+    commands.add_parser("watch").set_defaults(action=watch)
+    r = commands.add_parser("_run"); r.set_defaults(action=run); r.add_argument("id")
+    options = parser.parse_args()
+    options.action(options)
+
+
+if __name__ == "__main__":
+    main()
