@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""ts-runner-key: print one fresh Tailscale auth key for a runner.
+
+The key is single-use, ephemeral (the device leaves the tailnet soon after it
+goes offline), pre-approved, tagged tag:runner, and expires in a few minutes.
+It is minted with the OAuth client in ~/.config/login-node/tailscale-oauth.env
+(TS_CLIENT_ID, TS_CLIENT_SECRET), which stays on the login node; only the
+throwaway key is handed to a runner.
+
+    ts-runner-key [--tag tag:runner] [--expiry SECONDS]
+"""
+import argparse, json, os, urllib.parse, urllib.request
+from pathlib import Path
+
+API = "https://api.tailscale.com/api/v2"
+CREDENTIALS = Path(os.environ.get("TS_OAUTH_FILE", Path.home() / ".config/login-node/tailscale-oauth.env"))
+
+
+def post(url: str, body: bytes, headers: dict[str, str]) -> dict:
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        raise SystemExit(f"ts-runner-key: {url} answered {error.code}: {error.read().decode(errors='replace')}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--tag", default="tag:runner")
+    parser.add_argument("--expiry", type=int, default=300, help="seconds the key stays usable (default 300)")
+    options = parser.parse_args()
+    credentials = dict(line.strip().split("=", 1) for line in CREDENTIALS.read_text().splitlines()
+                       if "=" in line and not line.lstrip().startswith("#"))
+    token = post(f"{API}/oauth/token",
+                 urllib.parse.urlencode({"client_id": credentials["TS_CLIENT_ID"],
+                                         "client_secret": credentials["TS_CLIENT_SECRET"],
+                                         "grant_type": "client_credentials"}).encode(),
+                 {"Content-Type": "application/x-www-form-urlencoded"})["access_token"]
+    key = post(f"{API}/tailnet/-/keys",
+               json.dumps({"capabilities": {"devices": {"create": {
+                   "reusable": False, "ephemeral": True, "preauthorized": True, "tags": [options.tag]}}},
+                   "expirySeconds": options.expiry, "description": "login-node runner"}).encode(),
+               {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    print(key["key"])
+
+
+if __name__ == "__main__":
+    main()

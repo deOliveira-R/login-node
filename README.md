@@ -16,6 +16,10 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   folder under `~/jobs/runs/`; every state change is one JSON line in
   `~/jobs/events.jsonl`, the single place a person or an agent watches.
   `modules/job.sh` installs it.
+- `bin/ts-runner-key` prints one fresh Tailscale auth key for a runner
+  (single-use, ephemeral, tagged `tag:runner`, minutes of validity), minted
+  with an OAuth client whose secret stays on the node in
+  `~/.config/login-node/tailscale-oauth.env`.
 - `gce/project-setup.sh` is the cloud side, run from a workstation: the
   firewall rules and the instance's dedicated service account.
 

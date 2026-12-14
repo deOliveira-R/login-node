@@ -5,6 +5,6 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$HOME/.local/bin" "$HOME/jobs/runs"
-ln -sf "$repo/bin/job" "$HOME/.local/bin/job"
+for tool in job ts-runner-key; do ln -sf "$repo/bin/$tool" "$HOME/.local/bin/$tool"; done
 sudo loginctl enable-linger "$USER"   # runs are systemd user units; they must outlive the login
 "$HOME/.local/bin/job" ls >/dev/null && echo "job installed: $(readlink "$HOME/.local/bin/job")"
