@@ -41,7 +41,13 @@ export PATH="$HOME/.local/bin:$PATH"
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 
 log "Colab CLI"
-uv tool list | grep -q '^google-colab-cli ' || uv tool install google-colab-cli
+# A headless server has no desktop keyring, so the CLI cannot save its sign-in
+# and asks again on every command. keyrings.alt gives it a file backend
+# (~/.local/share/python_keyring, readable by the login user only).
+colab_python="$HOME/.local/share/uv/tools/google-colab-cli/bin/python"
+if ! { [ -x "$colab_python" ] && "$colab_python" -c 'import keyrings.alt' 2>/dev/null; }; then
+  uv tool install --force google-colab-cli --with keyrings.alt
+fi
 
 log "Claude Code"
 command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash

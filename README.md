@@ -10,7 +10,11 @@ computation runs elsewhere (Colab runtimes, GCE workers).
 - `modules/` holds optional parts added on top (Tailscale, Rex server, job
   dispatcher, per-project setup). Nothing project-specific goes in `bootstrap.sh`.
 
-No credential is stored in this repository.
+- `gce/project-setup.sh` is the cloud side, run from a workstation: the
+  firewall rules and the instance's dedicated service account.
+
+No credential is stored in this repository. Sign-ins (Claude Code, Antigravity,
+Colab, Tailscale) are done interactively on the node and stay there.
 
 ## Access
 
