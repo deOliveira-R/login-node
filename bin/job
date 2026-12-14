@@ -18,12 +18,22 @@ the checkout. Files the commands write under $JOB_OUT come back to
 ~/jobs/runs/ID/out/. `--upload` puts a file from the node beside the checkout;
 `--record` keeps a command's output (a tool version) with the result.
 
-`--cache KEY` keeps the named paths between jobs as one archive on the node
-(~/jobs/cache/KEY.tar.gz): restored before the clone, saved after the command.
+`--cache KEY` keeps the named paths between jobs as one archive: restored
+before the clone, saved after the command. With a job bucket configured it is
+gs://BUCKET/cache/KEY.tar.gz and the runtime moves it itself; without one it
+is ~/jobs/cache/KEY.tar.gz on the node, moved through the Colab CLI (slow).
 Paths are relative to the work directory, where the checkout is `src`, or
 absolute. Cache the checkout together with its build directory (see
 lib/job_runner.py for why). `--no-cache-save` restores without saving, for a
 measurement that should not pay for the save or disturb the cache.
+
+The job bucket is named in ~/.config/login-node/job-storage.env (JOB_BUCKET,
+JOB_BUCKET_ACCOUNT; see gce/job-storage.sh). For each run the node mints a
+short-lived token for that account, which reaches the bucket's objects and
+nothing else, puts it on the runtime as a file and renews it while the job
+runs. The job's commands find it through $JOB_BUCKET, $JOB_BUCKET_TOKEN_FILE
+and gcloud's own CLOUDSDK_AUTH_ACCESS_TOKEN_FILE. No lasting credential
+leaves the node.
 
 A run lives in ~/jobs/runs/ID/ (meta.json, log, result.json, out/). Every state
 change is one JSON line appended to ~/jobs/events.jsonl, so "something
@@ -35,7 +45,7 @@ download the results, stop. The stop is in a `finally`, cancel goes through the
 same path, and a sweep after every run stops any session of ours left without
 an owner. The exit code recorded is the command's own.
 """
-import argparse, json, os, shlex, shutil, signal, subprocess, sys, tarfile, time
+import argparse, json, os, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 
 JOBS = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs"))
@@ -48,6 +58,8 @@ CU_PER_HOUR = {False: 0.08, True: 0.26}    # measured 2026-12-13: standard, high
 CHUNK = 64 << 20                            # as in lib/job_runner.py: the cache is moved in pieces
 ALLOCATE_COOLDOWN = int(os.environ.get("JOB_ALLOCATE_COOLDOWN", 60))     # seconds between two `colab new`, each of which retries by itself
 ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then the run fails as an infrastructure failure
+STORAGE = Path(os.environ.get("JOB_STORAGE", Path.home() / ".config" / "login-node" / "job-storage.env"))
+TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
 GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
 TERMINAL = ("finished", "failed", "cancelled")
 
@@ -64,6 +76,29 @@ def emit(meta: dict, state: str, **more) -> None:
     with open(EVENTS, "a") as stream:
         stream.write(json.dumps(event) + "\n")
     (run / "state.json").write_text(json.dumps(event) + "\n")
+
+
+def storage() -> dict:
+    """The job bucket and the account runtimes act as, if this node has them configured."""
+    try:
+        return dict(line.split("=", 1) for line in STORAGE.read_text().split() if "=" in line)
+    except OSError:
+        return {}
+
+
+def put_token(backend, directory: Path, account: str) -> None:
+    """Mint a token for the bucket account and put it on the runtime. It lives for an hour."""
+    minted = subprocess.run(["gcloud", "auth", "print-access-token", "--impersonate-service-account", account],
+                            capture_output=True, text=True, timeout=120)
+    if minted.returncode != 0:
+        raise RuntimeError("no token for the job bucket: " + minted.stderr.strip()[-200:])
+    token = directory / "token"
+    token.touch(mode=0o600)
+    token.write_text(minted.stdout.strip() + "\n")
+    try:
+        backend.put(token, ".token")
+    finally:
+        token.unlink(missing_ok=True)
 
 
 def state_of(run_id: str) -> dict:
@@ -107,7 +142,7 @@ class Local:
         return source.exists()
 
     def stop(self) -> None:
-        pass
+        Path(f"{self.root}.token").unlink(missing_ok=True)
 
 
 class Colab:
@@ -199,7 +234,7 @@ def submit(options) -> None:
             "repo": options.repo, "rev": options.rev, "setup": options.setup,
             "command": command[0] if len(command) == 1 else shlex.join(command),
             "env": environment, "uploads": [path.name for path in uploads], "record": options.record,
-            "time_cap_minutes": options.time_cap,
+            "time_cap_minutes": options.time_cap, "bucket": storage().get("JOB_BUCKET"),
             "cache": {"key": options.cache, "paths": options.cache_path, "save": not options.no_cache_save} if options.cache else None}
     (run / "meta.json").touch(mode=0o600)                        # the environment may carry a token
     (run / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
@@ -232,7 +267,19 @@ def run(options) -> None:
             backend.put(directory / "meta.json", ".spec.json")
             for name in meta["uploads"]:
                 backend.put(directory / ("upload." + name), ".upload." + name)
-            cache = CACHE / (meta["cache"]["key"] + ".tar.gz") if meta.get("cache") else None
+            renewal = threading.Event()
+            if meta.get("bucket"):
+                account = storage()["JOB_BUCKET_ACCOUNT"]
+                put_token(backend, directory, account)
+
+                def renew() -> None:
+                    while not renewal.wait(TOKEN_RENEWAL):
+                        try:
+                            put_token(backend, directory, account)
+                        except Exception as error:      # the next round may succeed; the job goes on meanwhile
+                            log.write(f"[job] the bucket token was not renewed: {error}\n".encode())
+                threading.Thread(target=renew, daemon=True).start()
+            cache = CACHE / (meta["cache"]["key"] + ".tar.gz") if meta.get("cache") and not meta.get("bucket") else None
             if cache and cache.exists():
                 clock = time.monotonic()
                 piece = directory / "cache.part"
@@ -245,7 +292,10 @@ def run(options) -> None:
                 piece.unlink(missing_ok=True)
                 more["cache_upload_seconds"] = round(time.monotonic() - clock, 1)
             limit = (meta["time_cap_minutes"] + GUARD_MINUTES) * 60 if meta["time_cap_minutes"] else None
-            executed = backend.execute(limit)
+            try:
+                executed = backend.execute(limit)
+            finally:
+                renewal.set()
             if backend.get(".result.json", directory / "result.json"):
                 result = json.loads((directory / "result.json").read_text())
                 code = result["exit_code"]

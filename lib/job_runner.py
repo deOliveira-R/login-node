@@ -9,8 +9,9 @@ the setup command, run the command, save the cache. The first stage that fails
 ends the job with its exit code. Whatever the commands write under $JOB_OUT
 comes back to the node.
 
-The cache is one archive of the paths the job named, kept on the node between
-jobs. Paths are relative to the work directory (the checkout is `src`) or
+The cache is one archive of the paths the job named, kept between jobs: in
+the job bucket when the node has one configured (the runtime then fetches and
+stores it itself, at the speed of Google's network), otherwise on the node. Paths are relative to the work directory (the checkout is `src`) or
 absolute, and are restored to the same absolute place. When the checkout itself
 is cached, the clone stage becomes a fetch and a checkout in the restored tree,
 which touches only the files that changed: build tools that compare
@@ -75,6 +76,27 @@ def archive_tool() -> str:
     return "pigz -1" if shutil.which("pigz") else "gzip -1"
 
 
+def bucket_transfer(root: Path, spec: dict, method: str, name: str, local: Path) -> int:
+    """GET or PUT one object of the job bucket with curl; returns the HTTP status (0: no answer).
+    The token is a short-lived one for an account that reaches this bucket only. The node
+    renews the file during a long job, so it is read at the moment of use, and it goes to
+    curl in a header file: never on a command line, in the environment or in the log."""
+    header = Path(f"{root}.auth")
+    header.touch(mode=0o600)
+    header.write_text("Authorization: Bearer " + Path(f"{root}.token").read_text().strip() + "\n")
+    url = f"https://storage.googleapis.com/{spec['bucket']}/{name}"
+    transfer = ["--upload-file", str(local)] if method == "PUT" else ["--output", str(local)]
+    done = subprocess.run(["curl", "--silent", "--show-error", "--retry", "3", "--header", f"@{header}",
+                           "--write-out", "%{http_code}", *transfer, url], capture_output=True, text=True)
+    header.unlink(missing_ok=True)
+    status = int(done.stdout[-3:]) if done.stdout[-3:].isdigit() else 0
+    if status not in (200, 404):
+        print(f"[job] bucket {method} {name}: HTTP {status} {done.stderr.strip()[:200]}", flush=True)
+        if method == "GET":
+            local.unlink(missing_ok=True)       # what was written is an error message, not the object
+    return status
+
+
 def main() -> None:
     root = Path(os.environ.get("JOB_ROOT", "/content/job"))
     spec = json.loads(Path(f"{root}.spec.json").read_text())
@@ -87,9 +109,19 @@ def main() -> None:
     began = time.monotonic()
     deadline = began + spec["time_cap_minutes"] * 60 if spec.get("time_cap_minutes") else None
     environment = {**os.environ, **spec.get("env", {}), "JOB_ID": spec["id"], "JOB_ROOT": str(root), "JOB_OUT": str(out)}
+    if spec.get("bucket"):      # the job's own commands may use the bucket too (gcloud reads the token file)
+        environment.update(JOB_BUCKET=spec["bucket"], JOB_BUCKET_TOKEN_FILE=f"{root}.token",
+                           CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=f"{root}.token")
     result = {"id": spec["id"], "machine": machine(), "load_start": os.getloadavg(), "stages": {}, "records": {}}
     cache_file = Path(f"{root}.cache.tar.gz")
     cache_paths = [str((work / os.path.expanduser(path)).resolve()).lstrip("/") for path in (spec.get("cache") or {}).get("paths", [])]
+    cache_object = f"cache/{spec['cache']['key']}.tar.gz" if spec.get("cache") and spec.get("bucket") else None
+    if cache_object:
+        started = time.monotonic()
+        if bucket_transfer(root, spec, "GET", cache_object, cache_file) == 200:
+            result["stages"]["cache_fetch"] = {"seconds": round(time.monotonic() - started, 1), "bytes": cache_file.stat().st_size}
+        else:
+            cache_file.unlink(missing_ok=True)
     parts = sorted(root.parent.glob(cache_file.name + ".part*"))
     if parts:
         with open(cache_file, "wb") as whole:
@@ -137,7 +169,13 @@ def main() -> None:
     if (spec.get("cache") or {}).get("save") and present and not timed_out and failed_stage in (None, "command"):
         started = time.monotonic()
         done = subprocess.run(["tar", "-I", archive_tool(), "-cf", str(cache_file), "-C", "/", *present])
-        if done.returncode == 0:
+        if done.returncode == 0 and cache_object:
+            result["stages"]["cache_save"] = {"exit_code": 0, "seconds": round(time.monotonic() - started, 1), "bytes": cache_file.stat().st_size}
+            started = time.monotonic()
+            status = bucket_transfer(root, spec, "PUT", cache_object, cache_file)
+            result["stages"]["cache_store"] = {"http_status": status, "seconds": round(time.monotonic() - started, 1)}
+            print(f"[job] cache saved to the bucket: {cache_file.stat().st_size / 1e6:.0f} MB, HTTP {status}", flush=True)
+        elif done.returncode == 0:
             result["stages"]["cache_save"] = {"exit_code": 0, "seconds": round(time.monotonic() - started, 1), "bytes": cache_file.stat().st_size}
             result["cache_parts"] = 0
             with open(cache_file, "rb") as whole:

@@ -23,7 +23,8 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   to `~/jobs/runs/ID/out/`; `result.json` beside it holds the exit code, the
   time of each stage, the machine (CPU model, cores, load average at start
   and end) and the output of every `--record` command. `--cache` keeps the
-  named paths between jobs as one archive in `~/jobs/cache/`. Every state
+  named paths between jobs as one archive: in the job bucket when one is
+  configured, otherwise in `~/jobs/cache/`. Every state
   change is one JSON line in `~/jobs/events.jsonl`, the single place a person
   or an agent watches. `job --help` has the details; `lib/job_runner.py` is
   the part that runs on the runtime. `modules/job.sh` installs it.
@@ -44,6 +45,13 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   (single-use, ephemeral, tagged `tag:runner`, minutes of validity), minted
   with an OAuth client whose secret stays on the node in
   `~/.config/login-node/tailscale-oauth.env`.
+- `gce/job-storage.sh`, also run from a workstation, makes the job bucket
+  and a service account that reaches only its objects. Runtimes act as that
+  account through one-hour tokens the node mints and renews for each run; no
+  key exists. With `~/.config/login-node/job-storage.env` naming the bucket
+  and the account, every job gets `$JOB_BUCKET` and `$JOB_BUCKET_TOKEN_FILE`
+  (`gcloud storage` on the runtime uses the token without more setup), and
+  caches move between runtime and bucket directly.
 - `gce/project-setup.sh` is the cloud side, run from a workstation: the
   firewall rules and the instance's dedicated service account.
 
