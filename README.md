@@ -17,9 +17,10 @@ computation runs elsewhere (Colab runtimes, GCE workers).
              [--cache KEY --cache-path PATH [--cache-save]]... [--data NAME:PATH]
              [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
              [--patch FILE] [--array N] [--retry] [--owner WHO]
+             [--backend colab|gce] [--machine NAME] [--on-demand]
              (-- COMMAND | --script FILE [-- ARGUMENTS])
   job ls | status ID | log [-f] ID | peek ID [PATH] | wait ID | cancel ID
-  job watch | usage | sweep | cache ls | data ls | data put NAME DIR
+  job watch | usage | machines | sweep | cache ls | data ls | data put NAME DIR
   ```
 
   A job clones the repository at the revision, runs the setup commands and
@@ -49,6 +50,11 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   - `--require-cpu PATTERN` ends a job at once on a runtime with another
     processor: runtimes of one kind are not all the same machine.
   - `job peek ID [PATH]` shows what a running job has written so far.
+  - `--backend colab|gce` and `--machine NAME` choose where and on what: a
+    Colab runtime (CPU, high memory, or a GPU), or a Compute Engine machine
+    of any type the project's quota allows, made for the run and deleted
+    after it, spot unless `--on-demand`. `job machines` lists what can be
+    asked for.
   - A run has an owner (`--owner`, or `$JOB_OWNER`); `job ls --mine` lists
     one's own and `job cancel` refuses another's without `--force`.
 
@@ -97,6 +103,13 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   and the account, every job gets `$JOB_BUCKET` and `$JOB_BUCKET_TOKEN_FILE`
   (`gcloud storage` on the runtime uses the token without more setup), and
   caches move between runtime and bucket directly.
+- `gce/job-compute.sh` lets the node create Compute Engine machines for
+  jobs (`--backend gce`): the node's account may create and delete machines,
+  and attach to them the account that reaches only the job bucket.
+  `lib/gce-startup.sh` is what such a machine runs: it takes its job from its
+  metadata, runs the same runner as a Colab runtime, reports through the
+  bucket and powers off; nothing connects to it. Each machine carries a
+  maximum run time after which Google deletes it, whatever the node does.
 - `gce/project-setup.sh` is the cloud side, run from a workstation: the
   firewall rules and the instance's dedicated service account.
 

@@ -6,7 +6,8 @@
                [--cache KEY --cache-path PATH... [--cache-save]]...
                [--data NAME:PATH]... [--data-save NAME:PATH]...
                [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
-               [--array N] [--retry] [--high-mem] [--backend colab|local]
+               [--array N] [--retry]
+               [--backend colab|gce|local] [--machine NAME] [--on-demand] [--disk GB]
                (-- COMMAND... | --script FILE [-- ARGUMENTS...])
     job ls [--mine | --owner WHO]
                            the runs, oldest first, with their latest state
@@ -24,13 +25,16 @@
                            its exit code (1 for a failed or cancelled array)
     job watch              one line per event, as it happens (never exits)
     job usage              Colab's compute-unit balance, and what runs have used
+    job machines [--all]   what --machine can be on each backend, the quota left,
+                           and what runs have found those machines to be
     job cache ls           the caches: size, when written, by which run, at which revision
     job cache rm KEY       delete a cache
     job data ls            the datasets, likewise
     job data put NAME DIR  store a directory's contents as a dataset
     job data rm NAME       delete a dataset
-    job sweep [--unknown]  stop Colab sessions whose run has ended (--unknown: also
-                           sessions named job-* that no run here accounts for)
+    job sweep [--unknown]  stop Colab sessions and delete Compute Engine machines
+                           whose run has ended (--unknown: also those named job-*
+                           that no run here accounts for)
 
 A job is: clone REPO at REV (optional), run the setup commands, run COMMAND in
 the checkout. Files the commands write under $JOB_OUT come back to
@@ -102,6 +106,31 @@ threads per core, memory, GPUs) and how the job used it: CPU seconds per
 stage, cores_used for the command (CPU seconds per second of wall time), the
 peak of memory in use and of load. The last event repeats the main ones.
 
+`--backend` says where the job runs, `--machine` on what:
+
+  colab  A Colab runtime, paid in the account's compute units. Machines: cpu
+         (the default; 2 CPUs, 13 GB), cpu-highmem (8 CPUs, 52 GB; --high-mem
+         is the same), and the accelerators the account's plan allows: t4, l4,
+         g4, a100, h100 (GPUs) and v5e1, v6e1 (TPUs), most also as NAME-highmem.
+  gce    A Compute Engine machine made for the run and deleted after it, paid
+         in dollars by the project. --machine is any x86 machine type the
+         project's quota allows (default e2-standard-8); it is a spot machine
+         unless --on-demand is given, with a 100 GB disk unless --disk says
+         otherwise. A machine type is always the same processor, which a Colab
+         runtime is not. It takes about a minute to boot and prepare. It runs
+         Ubuntu 24.04 as root in /content/job like a Colab runtime, with a
+         compiler, pigz and uv, but with nothing else of what Colab installs
+         (its own Python is 3.12; use uv). A spot machine may be taken back at
+         any moment: the run then ends as a lost runtime does (so --retry
+         applies) and keeps the output of its last checkpoint, which on this
+         backend is made every 2 minutes unless --checkpoint says otherwise.
+         `job peek` shows files as of that checkpoint. Google deletes a
+         machine by itself after its time cap plus an allowance, or after
+         12 hours (JOB_GCE_MAX_HOURS) when the job has no cap.
+  local  The node itself: for small things and for testing.
+
+`job machines` lists both, with the CPU quota left for Compute Engine.
+
 A run belongs to an owner: `--owner WHO`, or $JOB_OWNER in the environment of
 whoever submits. `job ls --mine` lists one's own; `job cancel` refuses another
 owner's run without --force. The queue itself is first come, first served.
@@ -118,13 +147,14 @@ A run lives in ~/jobs/runs/ID/ (meta.json, log, result.json, out/). Every state
 change is one JSON line appended to ~/jobs/events.jsonl, so "something
 happened" has one place to look: `job watch` is `tail -F` on that file.
 
-Runs are queued through pueue (group "colab" caps how many runtimes are open at
-once). On Colab a run owns one session for its whole life: create, execute,
+Runs are queued through pueue (groups "colab" and "gce" cap how many runtimes
+of each kind are open at once). On Colab a run owns one session for its whole life: create, execute,
 download the results, stop. The stop is in a `finally`, cancel goes through the
 same path, and a sweep after every run stops any session of ours left without
 an owner. The exit code recorded is the command's own.
 """
-import argparse, fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
+import argparse, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
+import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 JOBS = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs"))
@@ -133,7 +163,17 @@ HERE = Path(__file__).resolve()
 RUNNER = HERE.parent.parent / "lib" / "job_runner.py"
 SESSION_PREFIX = "job-"
 COLAB_ROOT = "/content/job"
-CU_PER_HOUR = {False: 0.08, True: 0.26}    # measured 2026-12-13: standard, high-mem CPU runtimes
+STARTUP = HERE.parent.parent / "lib" / "gce-startup.sh"
+# What a job may ask Colab for: a CPU runtime, or one with an accelerator; most come in a high-memory shape too.
+COLAB_GPUS, COLAB_TPUS, COLAB_ONE_SHAPE = ("t4", "l4", "g4", "a100", "h100"), ("v5e1", "v6e1"), ("l4", "v5e1", "v6e1")
+CU_PER_HOUR = {"cpu": 0.08, "cpu-highmem": 0.26}    # measured 2026-12-13; an accelerator's rate is not recorded until measured
+DEFAULT_MACHINE = {"colab": "cpu", "gce": "e2-standard-8", "local": None}
+INSTANCE_PREFIX = "job-"
+GCE_IMAGE = ("ubuntu-2404-lts-amd64", "ubuntu-os-cloud")     # the release Colab runtimes run
+GCE_POLL = 20                               # seconds between two looks at a machine's report in the bucket
+GCE_MAX_HOURS = float(os.environ.get("JOB_GCE_MAX_HOURS", 12))  # a machine without a time cap is deleted by Google after this
+GCE_BOOT_MINUTES = 10                       # allowance for boot and preparation, on top of a time cap
+GCE_CHECKPOINT = 2                          # minutes; a spot machine can go at any moment, so its output is always checkpointed
 CHUNK = 64 << 20                            # as in lib/job_runner.py: the cache is moved in pieces
 ALLOCATE_COOLDOWN = int(os.environ.get("JOB_ALLOCATE_COOLDOWN", 60))     # seconds between two `colab new`, each of which retries by itself
 ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then the run fails as an infrastructure failure
@@ -148,6 +188,19 @@ OWNER = os.environ.get("JOB_OWNER") or None  # who is asking: a consumer's name,
 def plain(name: str) -> bool:
     """A name that may go into file and object names: letters, digits, - _ ."""
     return bool(name) and name.replace("-", "").replace("_", "").replace(".", "").isalnum() and not name.startswith(".")
+
+
+def machine_of(meta: dict) -> str | None:
+    """The kind of machine a run asked for; a run submitted before --machine said only whether it wanted high memory."""
+    return meta.get("machine") or ({True: "cpu-highmem", False: "cpu"}[bool(meta.get("high_mem"))] if meta["backend"] == "colab" else None)
+
+
+def colab_flags(machine: str) -> list[str] | None:
+    """`colab new` options for a machine name such as cpu, cpu-highmem, t4, a100-highmem, v5e1; None if there is no such machine."""
+    base, high = (machine[:-len("-highmem")], True) if machine.endswith("-highmem") else (machine, False)
+    if base not in ("cpu", *COLAB_GPUS, *COLAB_TPUS) or (high and base in COLAB_ONE_SHAPE):
+        return None
+    return ([] if base == "cpu" else ["--gpu" if base in COLAB_GPUS else "--tpu", base.upper()]) + (["--high-mem"] if high else [])
 
 
 def caches_of(meta: dict) -> list[dict]:
@@ -268,6 +321,8 @@ def pueue_tasks() -> dict:
 class Local:
     """Runs on the node itself, in the run's own folder. For small things and for testing `job`."""
 
+    needs_token = True
+
     def __init__(self, meta: dict, run: Path, log):
         self.root, self.log = run / "root", log
 
@@ -301,8 +356,10 @@ class Local:
 class Colab:
     """One Colab session per run, named after it, stopped when the run ends however it ends."""
 
+    needs_token = True
+
     def __init__(self, meta: dict, run: Path, log):
-        self.root, self.log, self.session, self.high_mem = COLAB_ROOT, log, SESSION_PREFIX + meta["id"], meta["high_mem"]
+        self.root, self.log, self.session, self.machine = COLAB_ROOT, log, SESSION_PREFIX + meta["id"], machine_of(meta)
         self.created = False
 
     def colab(self, *arguments: str, timeout: float | None = None, attempts: int = 1) -> int:
@@ -320,7 +377,7 @@ class Colab:
         # or is limiting the account. `colab new` asks three more times by itself (after 10, 20 and
         # 40 s); when that is refused too, wait for the cooldown and let it try again.
         for attempt in range(1, ALLOCATE_ATTEMPTS + 1):
-            if self.colab("new", "--session", self.session, *(["--high-mem"] if self.high_mem else []), timeout=900) == 0:
+            if self.colab("new", "--session", self.session, *(colab_flags(self.machine) or []), timeout=900) == 0:
                 return
             if attempt < ALLOCATE_ATTEMPTS:
                 self.log.write(f"[job] no runtime (attempt {attempt} of {ALLOCATE_ATTEMPTS}); asking again in {ALLOCATE_COOLDOWN} s\n".encode())
@@ -352,8 +409,257 @@ class Colab:
         return subprocess.run(["colab", "download", "--session", SESSION_PREFIX + run_id, COLAB_ROOT + path, str(local)],
                               timeout=300, capture_output=True, stdin=subprocess.DEVNULL).returncode == 0 and local.exists()
 
+# Compute Engine: the node speaks to Google's services as its own account.
 
-BACKENDS = {"colab": Colab, "local": Local}
+_cached: dict = {}
+
+
+def node_token() -> str:
+    """An access token of the node's own account: from the metadata server of the machine it runs on, else from gcloud."""
+    if _cached.get("token_until", 0) < time.time():
+        try:
+            request = urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                                             headers={"Metadata-Flavor": "Google"})
+            with urllib.request.urlopen(request, timeout=10) as answer:
+                granted = json.loads(answer.read())
+            _cached.update(token=granted["access_token"], token_until=time.time() + granted["expires_in"] - 120)
+        except (OSError, ValueError, KeyError):
+            printed = subprocess.run(["gcloud", "auth", "print-access-token"], capture_output=True, text=True, timeout=120).stdout.strip()
+            _cached.update(token=printed, token_until=time.time() + 600)
+    return _cached["token"]
+
+
+def cloud(method: str, url: str, body=None, headers: dict | None = None, into: Path | None = None) -> tuple[int, bytes]:
+    """One request to a Google API. Returns the HTTP status (0: no answer) and the body, which goes to a file if one is given."""
+    request = urllib.request.Request(url, data=body, method=method, headers={"Authorization": "Bearer " + node_token(), **(headers or {})})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as answer:
+            if into is None:
+                return answer.status, answer.read()
+            with open(into, "wb") as stream:
+                shutil.copyfileobj(answer, stream, 1 << 20)
+            return answer.status, b""
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+    except OSError:
+        return 0, b""
+
+
+def bucket_url(bucket: str, name: str) -> str:
+    return f"https://storage.googleapis.com/{bucket}/{urllib.parse.quote(name)}"
+
+
+def bucket_put(bucket: str, name: str, local: Path) -> bool:
+    with open(local, "rb") as stream:
+        return cloud("PUT", bucket_url(bucket, name), stream, {"Content-Length": str(local.stat().st_size)})[0] == 200
+
+
+def bucket_get(bucket: str, name: str, local: Path) -> bool:
+    found = cloud("GET", bucket_url(bucket, name), into=local)[0] == 200
+    if not found:
+        local.unlink(missing_ok=True)
+    return found
+
+
+def bucket_names(bucket: str, prefix: str) -> list[str]:
+    status, body = cloud("GET", f"https://storage.googleapis.com/storage/v1/b/{bucket}/o?prefix={urllib.parse.quote(prefix, safe='')}&fields=items(name)")
+    return [item["name"] for item in json.loads(body).get("items", [])] if status == 200 else []
+
+
+def project() -> str:
+    """The cloud project the node is in: where its job machines are made."""
+    if "project" not in _cached:
+        try:
+            request = urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/project/project-id", headers={"Metadata-Flavor": "Google"})
+            with urllib.request.urlopen(request, timeout=10) as answer:
+                _cached["project"] = answer.read().decode().strip()
+        except OSError:
+            _cached["project"] = subprocess.run(["gcloud", "config", "get", "project"], capture_output=True, text=True, timeout=60).stdout.strip()
+    return _cached["project"]
+
+
+def gce_zones() -> list[str]:
+    """Where to ask for a machine, in order: JOB_GCE_ZONES of the storage file, else the node's own zone and then the others of its region."""
+    named = storage().get("JOB_GCE_ZONES")
+    if named:
+        return named.split(",")
+    kept = JOBS / "gce-zones.json"
+    try:
+        return json.loads(kept.read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        request = urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/instance/zone", headers={"Metadata-Flavor": "Google"})
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            own = answer.read().decode().strip().rsplit("/", 1)[-1]
+    except OSError:
+        sys.exit("job: name the zones for Compute Engine machines as JOB_GCE_ZONES=zone,zone in " + str(STORAGE))
+    listed = subprocess.run(["gcloud", "compute", "zones", "list", "--project", project(), "--filter", f"region:{own.rsplit('-', 1)[0]} AND status=UP",
+                             "--format", "value(name)"], capture_output=True, text=True, timeout=120).stdout.split()
+    zones = [own] + sorted(zone for zone in listed if zone != own)
+    kept.write_text(json.dumps(zones) + "\n")
+    return zones
+
+
+def instance_name(run_id: str) -> str:
+    """A machine's name must be lowercase letters, digits and hyphens, 63 at most: the run's id made so, and a hash to keep it its own."""
+    return INSTANCE_PREFIX + re.sub(r"[^a-z0-9]+", "-", run_id.lower()).strip("-")[:44].rstrip("-") + "-" + hashlib.sha1(run_id.encode()).hexdigest()[:6]
+
+
+def instance_delete(name: str, zone: str | None, log=None) -> bool:
+    if zone is None:        # made, perhaps, by a create that was interrupted before it could say where
+        listed = subprocess.run(["gcloud", "compute", "instances", "list", "--project", project(), "--filter", f"name={name}", "--format", "value(zone.basename())"],
+                                capture_output=True, text=True, timeout=120).stdout.split()
+        if not listed:
+            return True
+        zone = listed[0]
+    for _ in range(3):
+        done = subprocess.run(["gcloud", "compute", "instances", "delete", name, "--project", project(), "--zone", zone, "--quiet"],
+                              capture_output=True, text=True, timeout=600)
+        if log:
+            log.write((done.stdout + done.stderr).encode())
+        if done.returncode == 0 or "was not found" in done.stderr:
+            return True
+        time.sleep(10)
+    return False
+
+
+class Gce:
+    """One Compute Engine machine per run, made for it and deleted when the run ends however it ends.
+
+    Nothing connects to the machine. Its startup script (lib/gce-startup.sh) takes the spec and the runner from the
+    machine's metadata and the run's files from gs://BUCKET/runs/ID/in/, and reports under runs/ID/vm/: the log as
+    it grows, then the result, the output and a `done` marker. The node watches the bucket and the machine's state.
+    The machine acts as the bucket's account, so it can reach the bucket and nothing else.
+
+    A spot machine (the default) costs a fraction of the price and may be taken back at any moment; that ends the
+    run as a lost runtime does, so --retry applies, and what the last checkpoint held is kept. Google deletes the
+    machine by itself when its maximum run time is over (the time cap plus an allowance, else JOB_GCE_MAX_HOURS):
+    the bound on what a machine can cost if this node is not there to delete it."""
+    needs_token = False
+
+    def __init__(self, meta: dict, run: Path, log):
+        self.meta, self.run, self.log, self.bucket = meta, run, log, meta["bucket"]
+        self.name, self.zone, self.prefix, self.files, self.attempted = instance_name(meta["id"]), None, f"runs/{meta['id']}", [], False
+
+    def say(self, line: str) -> None:
+        self.log.write(f"[job] {line}\n".encode())
+        self.log.flush()
+
+    def start(self) -> None:
+        pass                    # the machine is made once its files are in the bucket: see execute
+
+    def put(self, local: Path, suffix: str) -> None:
+        if suffix in (".token", ".spec.json"):      # the machine has its own token; the spec travels as metadata
+            return
+        if not bucket_put(self.bucket, f"{self.prefix}/in/{suffix[1:]}", local):
+            raise RuntimeError(f"upload of {local.name} to the bucket failed")
+        self.files.append(suffix[1:])
+
+    def create(self) -> None:
+        meta, account = self.meta, storage()["JOB_BUCKET_ACCOUNT"]
+        minutes = meta["time_cap_minutes"] + GUARD_MINUTES + GCE_BOOT_MINUTES if meta.get("time_cap_minutes") else GCE_MAX_HOURS * 60
+        labels = "purpose=job" + (",owner=" + re.sub(r"[^a-z0-9_-]", "-", meta["owner"].lower())[:63] if meta.get("owner") else "")
+        command = ["gcloud", "compute", "instances", "create", self.name, "--project", project(), "--machine-type", meta["machine"],
+                   "--provisioning-model", "SPOT" if meta.get("spot", True) else "STANDARD",
+                   "--instance-termination-action", "DELETE", "--max-run-duration", f"{int(minutes * 60)}s",
+                   "--image-family", GCE_IMAGE[0], "--image-project", GCE_IMAGE[1],
+                   "--boot-disk-size", f"{meta.get('disk_gb') or 100}GB", "--boot-disk-type", "pd-balanced",
+                   "--service-account", account, "--scopes", "cloud-platform", "--no-restart-on-failure", "--labels", labels,
+                   "--metadata", f"job-id={meta['id']},job-bucket={self.bucket},job-files={' '.join(self.files)}",
+                   "--metadata-from-file", f"startup-script={STARTUP},job-spec={self.run / 'meta.json'},job-runner={RUNNER}"]
+        self.attempted = True
+        for attempt in range(1, ALLOCATE_ATTEMPTS + 1):
+            for zone in gce_zones():
+                done = subprocess.run([*command, "--zone", zone], capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+                self.log.write((done.stdout + done.stderr).encode())
+                self.log.flush()
+                if done.returncode == 0 or "already exists" in done.stderr:
+                    self.zone = zone
+                    (self.run / "instance").write_text(json.dumps({"name": self.name, "zone": zone, "machine": meta["machine"]}) + "\n")
+                    return
+                if "quota" in done.stderr.lower():      # others' machines are in the way: they end, so wait and ask again
+                    break
+                if not any(sign in done.stderr for sign in ("ZONE_RESOURCE_POOL_EXHAUSTED", "does not have enough resources", "does not exist in zone",
+                                                            "not available in", "UNSUPPORTED_OPERATION")):
+                    raise AllocationRefused("Compute Engine refused the machine: " + done.stderr.strip()[-400:])
+            if attempt < ALLOCATE_ATTEMPTS:
+                self.say(f"no machine (attempt {attempt} of {ALLOCATE_ATTEMPTS}); asking again in {ALLOCATE_COOLDOWN} s")
+                time.sleep(ALLOCATE_COOLDOWN)
+        raise AllocationRefused(f"Compute Engine had no {meta['machine']} for this run after {ALLOCATE_ATTEMPTS} attempts")
+
+    def status(self) -> str | None:
+        """PROVISIONING, STAGING, RUNNING, STOPPING, TERMINATED...; None when the machine is no more; UNKNOWN when nothing answered."""
+        status, body = cloud("GET", f"https://compute.googleapis.com/compute/v1/projects/{project()}/zones/{self.zone}/instances/{self.name}?fields=status")
+        return json.loads(body)["status"] if status == 200 else None if status == 404 else "UNKNOWN"
+
+    def mirror(self, offset: int) -> int:
+        """Append to the run's log what the machine's log has gained since the last look."""
+        status, body = cloud("GET", bucket_url(self.bucket, self.prefix + "/vm/log"), headers={"Range": f"bytes={offset}-"})
+        if status in (200, 206) and body:
+            self.log.write(body)
+            self.log.flush()
+            return offset + len(body)
+        return offset
+
+    def reported(self) -> bool:
+        return bool(bucket_names(self.bucket, self.prefix + "/vm/done"))
+
+    def execute(self, limit: float | None) -> int:
+        self.create()
+        began, offset, unknown = time.monotonic(), 0, 0
+        while True:
+            time.sleep(GCE_POLL)
+            offset = self.mirror(offset)
+            if self.reported():
+                self.mirror(offset)
+                return 0
+            status = self.status()
+            unknown = unknown + 1 if status == "UNKNOWN" else 0
+            if unknown > 30:
+                raise RuntimeError("the machine's state could not be read for ten minutes")
+            if status not in ("PROVISIONING", "STAGING", "RUNNING", "UNKNOWN"):
+                time.sleep(10)          # a machine powers off right after its last upload: look once more
+                self.mirror(offset)
+                if self.reported():
+                    return 0
+                self.say(f"the machine is {status or 'gone'} and has not reported: it was taken back (a spot machine) or lost")
+                return 1
+            if limit and time.monotonic() - began > limit + GCE_BOOT_MINUTES * 60:
+                raise subprocess.TimeoutExpired("gce", limit)
+
+    def get(self, suffix: str, local: Path) -> bool:
+        return bucket_get(self.bucket, f"{self.prefix}/vm/{suffix[1:]}", local)
+
+    def stop(self) -> None:
+        if self.attempted and not instance_delete(self.name, self.zone, self.log):
+            self.say(f"the machine {self.name} could not be deleted; `job sweep` will try again, and Google deletes it at its maximum run time")
+        for name in bucket_names(self.bucket, self.prefix + "/in/") + bucket_names(self.bucket, self.prefix + "/vm/"):
+            cloud("DELETE", bucket_url(self.bucket, name))
+
+    @staticmethod
+    def peek(run_id: str, path: str, local: Path) -> bool:
+        """From what the machine last put in the bucket: its list of files (20 s old at most), or a file out of the last checkpoint."""
+        bucket = json.loads((RUNS / run_id / "meta.json").read_text())["bucket"]
+        if path == ".files":
+            return bucket_get(bucket, f"runs/{run_id}/vm/files", local)
+        archive = RUNS / run_id / "peek.tar.gz"
+        try:
+            if not bucket_get(bucket, f"runs/{run_id}/out.tar.gz", archive):
+                return False
+            with tarfile.open(archive) as packed:
+                member = packed.extractfile("./" + path[len("/out/"):])
+                if member is None:
+                    return False
+                local.write_bytes(member.read())
+            return True
+        except (KeyError, tarfile.TarError):
+            return False
+        finally:
+            archive.unlink(missing_ok=True)
+
+
+BACKENDS = {"colab": Colab, "local": Local, "gce": Gce}
 
 
 def colab_sessions() -> list[str]:
@@ -377,19 +683,34 @@ def low_balance(balance: float | None) -> str | None:
     return None
 
 
-def sweep(options=None) -> None:
-    """Stop sessions named like ours whose run has ended. A session nobody owns only burns compute units.
-    A session whose run this JOBS_DIR does not know is left alone unless --unknown is given: it may
-    belong to another jobs directory."""
-    for session in colab_sessions():
-        if session.startswith(SESSION_PREFIX):
-            state = state_of(session[len(SESSION_PREFIX):]).get("state")
-            if state in TERMINAL or (state is None and getattr(options, "unknown", False)):
-                subprocess.run(["colab", "stop", "--session", session], timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                print(f"stopped leaked session {session}")
-                with open(EVENTS, "a") as stream:
-                    stream.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": session[len(SESSION_PREFIX):],
-                                             "state": "leak-stopped", "session": session}) + "\n")
+def sweep(options=None, gce: bool | None = None) -> None:
+    """Stop sessions and delete machines named like ours whose run has ended: one nobody owns only costs.
+    One whose run this JOBS_DIR does not know is left alone unless --unknown is given: it may belong to
+    another jobs directory. After a run only its own kind is swept; `job sweep` looks at both."""
+    unknown = getattr(options, "unknown", False)
+
+    def leaked(run_id: str | None, what: str, name: str) -> None:
+        print(f"stopped leaked {what} {name}")
+        with open(EVENTS, "a") as stream:
+            stream.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": run_id or name, "state": "leak-stopped", what: name}) + "\n")
+
+    if gce is not True:
+        for session in colab_sessions():
+            if session.startswith(SESSION_PREFIX):
+                state = state_of(session[len(SESSION_PREFIX):]).get("state")
+                if state in TERMINAL or (state is None and unknown):
+                    subprocess.run(["colab", "stop", "--session", session], timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    leaked(session[len(SESSION_PREFIX):], "session", session)
+    if gce or (gce is None and storage().get("JOB_BUCKET_ACCOUNT") and any(RUNS.glob("*/instance"))):
+        owners = {json.loads(path.read_text())["name"]: path.parent.name for path in RUNS.glob("*/instance")}
+        listed = subprocess.run(["gcloud", "compute", "instances", "list", "--project", project(), "--filter", "labels.purpose=job",
+                                 "--format", "json(name,zone.basename())"], capture_output=True, text=True, timeout=120)
+        for item in json.loads(listed.stdout or "[]"):
+            run_id = owners.get(item["name"])
+            state = state_of(run_id).get("state") if run_id else None
+            if state in TERMINAL or (run_id is None and unknown):
+                if instance_delete(item["name"], item["zone"]):
+                    leaked(run_id, "machine", item["name"])
 
 
 def create_run(meta: dict, files: dict[str, Path]) -> None:
@@ -405,7 +726,7 @@ def create_run(meta: dict, files: dict[str, Path]) -> None:
 
 def enqueue(meta: dict) -> None:
     # Only the run id is on the queue's command line: the spec, with its environment, stays in the run folder.
-    group = "colab" if meta["backend"] == "colab" else "default"
+    group = meta["backend"] if meta["backend"] in ("colab", "gce") else "default"
     task = pueue("add", "--print-task-id", "--group", group, "--label", "job:" + meta["id"], "--",
                  shlex.join([sys.executable, str(HERE), "_run", meta["id"]])).strip()
     (RUNS / meta["id"] / "pueue-task").write_text(task + "\n")
@@ -471,6 +792,15 @@ def submit(options) -> None:
             re.compile(options.require_cpu)
         except re.error as error:
             sys.exit(f"job submit: --require-cpu is not a pattern: {error}")
+    machine = options.machine or ("cpu-highmem" if options.high_mem and options.backend == "colab" else DEFAULT_MACHINE[options.backend])
+    if options.backend == "colab" and colab_flags(machine) is None:
+        sys.exit(f"job submit: Colab has no machine {machine!r}; see `job machines`")
+    if options.backend == "gce" and not (bucket and storage().get("JOB_BUCKET_ACCOUNT")):
+        sys.exit("job submit: --backend gce needs the job bucket and its account, and this node has none configured")
+    if options.backend == "gce" and not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)+", machine):
+        sys.exit(f"job submit: {machine!r} is not a Compute Engine machine type (e2-standard-8, c3-highcpu-22, ...); see `job machines`")
+    if options.backend != "gce" and (options.on_demand or options.disk):
+        sys.exit("job submit: --on-demand and --disk are for --backend gce")
     owner = options.owner or OWNER
     if owner and not plain(owner):
         sys.exit("job submit: an owner is a short name of letters, digits, - _ .")
@@ -485,13 +815,16 @@ def submit(options) -> None:
         shown = shlex.join([Path(options.script).name, *command])
     name = options.name or (Path(options.repo).stem if options.repo else Path(options.script or command[0]).stem)
     stem = time.strftime("%Y%m%d-%H%M%S") + "-" + "".join(c if c.isalnum() or c in "-_." else "-" for c in name)
-    meta = {"id": stem, "name": name, "owner": owner, "backend": options.backend, "high_mem": options.high_mem,
+    meta = {"id": stem, "name": name, "owner": owner, "backend": options.backend, "machine": machine, "high_mem": (machine or "").endswith("-highmem"),
             "repo": options.repo, "rev": options.rev, "setup": options.setup,
             "command": shown, "script": Path(options.script).name if options.script else None, "script_args": command if options.script else [],
             "env": environment, "uploads": [path.name for path in map(Path, options.upload)], "record": options.record,
             "time_cap_minutes": options.time_cap, "bucket": bucket, "caches": caches,
-            "data": data, "data_save": data_save, "require_cpu": options.require_cpu, "checkpoint_minutes": options.checkpoint,
+            "data": data, "data_save": data_save, "require_cpu": options.require_cpu,
+            "checkpoint_minutes": options.checkpoint or (GCE_CHECKPOINT if options.backend == "gce" else None),
             "patch": bool(options.patch), "retry": options.retry}
+    if options.backend == "gce":
+        meta.update(spot=not options.on_demand, disk_gb=options.disk)
     ARRAYS.mkdir(exist_ok=True)
     for attempt in range(1, 100):       # two submissions of one name in one second: the folder decides who has the id
         run_id = stem if attempt == 1 else f"{stem}-{attempt}"
@@ -557,7 +890,7 @@ def run(options) -> None:
             if meta.get("script"):
                 backend.put(directory / "script", ".script")
             renewal = threading.Event()
-            if meta.get("bucket"):
+            if meta.get("bucket") and backend.needs_token:
                 account = storage()["JOB_BUCKET_ACCOUNT"]
                 put_token(backend, directory, account)
 
@@ -639,8 +972,15 @@ def run(options) -> None:
                 except Exception as error:
                     more["note"] = (more.get("note", "") + f"; checkpoint: {error}").lstrip("; ")
             seconds = round(time.monotonic() - began, 1)
-            if meta["backend"] == "colab":
-                more["compute_units"] = round(seconds / 3600 * CU_PER_HOUR[meta["high_mem"]], 4)
+            more["machine"] = machine_of(meta)
+            if meta["backend"] == "colab" and machine_of(meta) in CU_PER_HOUR:
+                more["compute_units"] = round(seconds / 3600 * CU_PER_HOUR[machine_of(meta)], 4)
+            if meta["backend"] == "gce":
+                more.update(spot=meta.get("spot", True), machine_hours=round(seconds / 3600, 4))
+            try:
+                machine_seen(meta, directory)
+            except Exception:
+                pass
             # One more try, and only when the job asked for it and the failure was not the command's:
             # the runtime or a transfer was lost. Never after a refused allocation, never a second time.
             if (meta.get("retry") and not meta.get("retry_of") and state == "failed"
@@ -657,12 +997,30 @@ def run(options) -> None:
                 if low_balance(balance):
                     more["warning"] = low_balance(balance)
             emit(meta, state, exit_code=code, seconds=seconds, **more)
-            if meta["backend"] == "colab":
+            if meta["backend"] in ("colab", "gce"):
                 try:
-                    sweep()
+                    sweep(gce=meta["backend"] == "gce")
                 except Exception:
                     pass
     sys.exit(code)
+
+
+def machine_seen(meta: dict, directory: Path) -> None:
+    """Keep what a run found its kind of machine to be, for `job machines`: the shapes are not documented anywhere else."""
+    if not (directory / "result.json").exists() or not machine_of(meta):
+        return
+    facts = json.loads((directory / "result.json").read_text())["machine"]
+    with open(JOBS / "machines.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            seen = json.loads((JOBS / "machines.json").read_text())
+        except (OSError, ValueError):
+            seen = {}
+        entry = seen.setdefault(f"{meta['backend']}:{machine_of(meta)}", {"cpu_models": {}})
+        entry.update(cores=facts.get("cores"), physical_cores=facts.get("physical_cores"), memory_mb=facts.get("memory_mb"),
+                     gpus=facts.get("gpus"), last=meta["id"])
+        entry["cpu_models"][facts.get("cpu_model") or "?"] = entry["cpu_models"].get(facts.get("cpu_model") or "?", 0) + 1
+        (JOBS / "machines.json").write_text(json.dumps(seen, indent=1) + "\n")
 
 
 def checkpoint_settle(meta: dict, directory: Path) -> dict:
@@ -696,6 +1054,8 @@ def cancel_run(run_id: str) -> None:
             emit(meta, "cancelled", exit_code=None, note="the run did not stop when asked and was killed")
         if meta["backend"] == "colab" and SESSION_PREFIX + run_id in colab_sessions():     # never trust, look
             subprocess.run(["colab", "stop", "--session", SESSION_PREFIX + run_id], timeout=120)
+        if meta["backend"] == "gce" and (run / "instance").exists():
+            instance_delete(instance_name(run_id), None)
         print(f"{run_id}: {state_of(run_id).get('state')}")
     else:
         if task:
@@ -819,6 +1179,62 @@ def peek(options) -> None:
         local.unlink()
 
 
+def machines(options) -> None:
+    """What a job can ask for with --machine, on each backend, and what runs have found those machines to be."""
+    try:
+        seen = json.loads((JOBS / "machines.json").read_text())
+    except (OSError, ValueError):
+        seen = {}
+
+    def found(key: str) -> str:
+        entry = seen.get(key)
+        if not entry:
+            return "not used yet"
+        models = ", ".join(f"{model} ({count})" for model, count in sorted(entry["cpu_models"].items(), key=lambda pair: -pair[1]))
+        return (f"{entry.get('cores')} CPUs ({entry.get('physical_cores')} cores), {(entry.get('memory_mb') or 0) / 1024:.0f} GB"
+                + (f", {'; '.join(entry['gpus'])}" if entry.get("gpus") else "") + f"; seen: {models}")
+
+    print("colab   --backend colab --machine NAME   (compute units per hour where measured)")
+    for name in ["cpu", "cpu-highmem"] + [gpu + suffix for gpu in COLAB_GPUS for suffix in (("",) if gpu in COLAB_ONE_SHAPE else ("", "-highmem"))] + list(COLAB_TPUS):
+        rate = f"{CU_PER_HOUR[name]:.2f} CU/h" if name in CU_PER_HOUR else "rate not measured"
+        print(f"  {name:14} {rate:18} {found('colab:' + name)}")
+    print("  Which accelerators the account may have depends on its Colab plan; a refused one fails the run at allocation.")
+    if not storage().get("JOB_BUCKET_ACCOUNT"):
+        print("\ngce     not configured on this node (see gce/job-compute.sh)")
+        return
+    zone = gce_zones()[0]
+    region = zone.rsplit("-", 1)[0]
+
+    def quotas(*command: str) -> dict:
+        listed = subprocess.run(["gcloud", "compute", *command, "--project", project(), "--format", "json(quotas)"], capture_output=True, text=True, timeout=120)
+        return {quota["metric"]: quota["limit"] - quota["usage"] for quota in json.loads(listed.stdout or "{}").get("quotas", [])}
+
+    regional, everywhere = quotas("regions", "describe", region), quotas("project-info", "describe")
+    free = int(min(regional.get("CPUS", 0), everywhere.get("CPUS_ALL_REGIONS", regional.get("CPUS", 0))))
+    print(f"\ngce     --backend gce --machine TYPE [--on-demand] [--disk GB]   (spot unless --on-demand; {region})")
+    limits = {metric[:-len("_CPUS")].lower(): int(left) for metric, left in regional.items()
+              if metric.endswith("_CPUS") and not metric.startswith(("COMMITTED", "PREEMPTIBLE")) and left < free}
+    print(f"  CPUs free for new machines now: {free}" + (" (fewer in the families " + ", ".join(f"{family}: {left}" for family, left in sorted(limits.items())) + ")" if limits else ""))
+    gpus = int(everywhere.get("GPUS_ALL_REGIONS", 0))
+    print(f"  GPUs: {gpus} allowed" + (" (the project has no GPU quota: it is asked of Google in the console, IAM & Admin > Quotas, GPUS_ALL_REGIONS)" if not gpus else ""))
+    listed = subprocess.run(["gcloud", "compute", "machine-types", "list", "--project", project(), "--zones", zone,
+                             "--filter", f"guestCpus>=2 AND guestCpus<={max(free, 2)} AND isSharedCpu=false", "--format", "json(name,guestCpus,memoryMb)"],
+                            capture_output=True, text=True, timeout=120)
+    families: dict[str, list] = {}
+    for item in json.loads(listed.stdout or "[]"):
+        family, series = item["name"].rsplit("-", 1)[0], item["name"].split("-")[0]
+        if item["name"].endswith(("-lssd", "-metal")) or item["guestCpus"] > limits.get(series, free):
+            continue
+        if options.all or series in ("e2", "n2", "n2d", "c2", "c2d", "c3", "c3d", "n4", "c4", "t2d"):
+            families.setdefault(family, []).append((item["guestCpus"], item["memoryMb"] / 1024, item["name"]))
+    for family, shapes in sorted(families.items()):
+        print(f"  {family:16} " + "  ".join(f"{name.rsplit('-', 1)[1]}: {memory:g} GB" for cpus, memory, name in sorted(shapes)))
+    print("  (TYPE is FAMILY-CPUS, as in e2-standard-8. x86 only; the image is Ubuntu 24.04. Prices: Google's Compute Engine price list.)")
+    for key in sorted(seen):
+        if key.startswith("gce:"):
+            print(f"  {key[4:]:16} {found(key)}")
+
+
 def latest_states() -> dict[str, dict]:
     states = {}
     if EVENTS.exists():
@@ -914,8 +1330,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="job", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="action_name", required=True)
     s = commands.add_parser("submit"); s.set_defaults(action=submit)
-    s.add_argument("--name"); s.add_argument("--backend", choices=("colab", "local"), default="colab")
-    s.add_argument("--high-mem", action="store_true")
+    s.add_argument("--name"); s.add_argument("--backend", choices=("colab", "gce", "local"), default="colab")
+    s.add_argument("--machine"); s.add_argument("--high-mem", action="store_true")
+    s.add_argument("--on-demand", action="store_true"); s.add_argument("--disk", type=int, metavar="GB")
     s.add_argument("--owner"); s.add_argument("--repo"); s.add_argument("--rev")
     s.add_argument("--setup", action="append", default=[], metavar="CMD"); s.add_argument("--script", metavar="FILE")
     s.add_argument("--data", action="append", default=[], metavar="NAME:PATH")
@@ -941,6 +1358,7 @@ def main() -> None:
     l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("-f", "--follow", action="store_true"); l.add_argument("id")
     commands.add_parser("watch").set_defaults(action=watch)
     commands.add_parser("usage").set_defaults(action=usage)
+    p = commands.add_parser("machines"); p.set_defaults(action=machines); p.add_argument("--all", action="store_true")
     t = commands.add_parser("wait"); t.set_defaults(action=wait); t.add_argument("id"); t.add_argument("--timeout", type=float, metavar="MINUTES")
     c = commands.add_parser("cache"); c.set_defaults(action=cache)
     c.add_argument("verb", choices=("ls", "rm")); c.add_argument("key", nargs="?")

@@ -1,0 +1,69 @@
+#!/bin/bash
+# The machine's side of a Compute Engine job (`job submit --backend gce`): the
+# startup script of a machine made for one run. It reads the job from its own
+# metadata, runs lib/job_runner.py as a Colab runtime would, reports through
+# the job bucket and powers off. Nothing connects to the machine; the node
+# deletes it.
+#
+# Metadata the node sets: job-id, job-bucket, job-files (names of the files
+# to fetch from gs://BUCKET/runs/ID/in/), job-spec and job-runner (the files
+# themselves: the spec carries the job's environment, which stays out of the
+# bucket, where every job's token could read it).
+#
+# What it writes to gs://BUCKET/runs/ID/vm/: log and files (every 20 s, so the
+# node can show them), then result.json and out.tar.gz, then `done`.
+#
+# The job root is /content/job and the user root with HOME=/root, as on Colab:
+# caches hold absolute paths, so one cache serves both kinds of runtime.
+export HOME=/root DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+cd /root
+ROOT=/content/job
+mkdir -p /content
+
+metadata() { curl --silent --fail --header Metadata-Flavor:Google "http://metadata.google.internal/computeMetadata/v1/instance/$1"; }
+ID=$(metadata attributes/job-id)
+OBJECTS="https://storage.googleapis.com/$(metadata attributes/job-bucket)/runs/$ID"
+
+# The machine's account reaches the job bucket and nothing else. The runner reads the token from a file, as it does
+# on Colab, where the node puts it; here the machine asks for its own, and again before one can expire.
+token() {
+  metadata service-accounts/default/token | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])' > "$ROOT.token.new" &&
+    chmod 600 "$ROOT.token.new" && mv "$ROOT.token.new" "$ROOT.token"
+  { printf 'Authorization: Bearer '; cat "$ROOT.token"; } > "$ROOT.header.new" && chmod 600 "$ROOT.header.new" && mv "$ROOT.header.new" "$ROOT.header"
+}
+put() { [ -f "$1" ] && curl --silent --fail --retry 3 --request PUT --header "@$ROOT.header" --upload-file "$1" --output /dev/null "$OBJECTS/vm/$2"; }
+token
+( while sleep 300; do token; done ) &
+
+metadata attributes/job-spec > "$ROOT.spec.json"
+metadata attributes/job-runner > /content/job_runner.py
+: > "$ROOT.log"
+for name in $(metadata attributes/job-files); do
+  curl --silent --fail --retry 3 --header "@$ROOT.header" --output "$ROOT.$name" "$OBJECTS/in/$name" ||
+    echo "[job] could not fetch $name from the bucket" >> "$ROOT.log"
+done
+( while sleep 20; do put "$ROOT.log" log; put "$ROOT.files" files; done ) &
+reporter=$!
+
+{
+  echo "[job] machine $(metadata machine-type | sed 's#.*/##') in $(metadata zone | sed 's#.*/##'): $(nproc) CPUs"
+  # What a Colab runtime has and a stock Ubuntu image lacks, as far as jobs have needed it: a compiler, pigz, uv.
+  { apt-get -o DPkg::Lock::Timeout=300 -qq update &&
+      NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=300 -qq install -y build-essential pkg-config pigz unzip python3-venv &&
+      curl --location --silent --show-error --fail https://astral.sh/uv/install.sh |
+        env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh; } > /var/log/job-prepare.log 2>&1 ||
+    { echo "[job] preparing the machine failed; the job runs on what there is:"; tail -n 20 /var/log/job-prepare.log; }
+  echo "[job] machine prepared $SECONDS s after its start script began"
+} >> "$ROOT.log" 2>&1
+
+JOB_ROOT=$ROOT python3 /content/job_runner.py >> "$ROOT.log" 2>&1
+echo "[job] runner ended with $?" >> "$ROOT.log"
+
+kill "$reporter" 2>/dev/null
+token
+put "$ROOT.result.json" result.json
+put "$ROOT.out.tar.gz" out.tar.gz
+put "$ROOT.log" log
+date --utc > "$ROOT.done"
+put "$ROOT.done" done
+shutdown -h now

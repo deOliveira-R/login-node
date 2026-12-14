@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # pueue: the command queue of the login node (queue, concurrency caps per group,
 # logs, restart of failed tasks). Idempotent. Installs the release binaries,
-# runs the daemon as a systemd user service, creates the "colab" group, and
+# runs the daemon as a systemd user service, creates the "colab" and "gce" groups, and
 # points the completion callback at bin/pueue-event so every finished task
 # appends one line to ~/jobs/events.jsonl.
 set -euo pipefail
 PUEUE_VERSION=${PUEUE_VERSION:-v4.0.5}
 COLAB_PARALLEL=${COLAB_PARALLEL:-4}
+GCE_PARALLEL=${GCE_PARALLEL:-4}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 bin="$HOME/.local/bin"; mkdir -p "$bin" "$HOME/jobs"
 export PATH="$bin:$PATH" XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -47,4 +48,6 @@ if ! grep -qxF "$wanted" "$config"; then
 fi
 pueue group | grep -q '"colab"' || pueue group add colab
 pueue parallel "$COLAB_PARALLEL" --group colab
+pueue group | grep -q '"gce"' || pueue group add gce   # Compute Engine machines; the project's CPU quota is the real limit
+pueue parallel "$GCE_PARALLEL" --group gce
 pueue group

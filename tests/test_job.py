@@ -465,6 +465,41 @@ class CancelAndRetry(JobCase):
         self.assertEqual((verdict["state"], verdict["tasks"]), ("finished", 2))
 
 
+class Machines(unittest.TestCase):
+    """Names: what a job may ask of Colab, and what a Compute Engine machine is called."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("job_node", str(JOB))
+        cls.job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job_node", loader))
+        loader.exec_module(cls.job)
+
+    def test_colab_machines_become_the_cli_options(self):
+        self.assertEqual(self.job.colab_flags("cpu"), [])
+        self.assertEqual(self.job.colab_flags("cpu-highmem"), ["--high-mem"])
+        self.assertEqual(self.job.colab_flags("a100-highmem"), ["--gpu", "A100", "--high-mem"])
+        self.assertEqual(self.job.colab_flags("v5e1"), ["--tpu", "V5E1"])
+        for name in ("l4-highmem", "e2-standard-8", "gpu", ""):
+            self.assertIsNone(self.job.colab_flags(name), name)
+        self.assertEqual(self.job.machine_of({"backend": "colab", "high_mem": True}), "cpu-highmem")     # a run from before --machine
+
+    def test_a_machine_is_named_after_its_run_within_what_names_allow(self):
+        for run_id in ("20261214-113545-smoke-a", "20261214-113545-Odd_Name.With.Dots-t12-r1", "20261214-113545-" + "x" * 80):
+            name = self.job.instance_name(run_id)
+            self.assertRegex(name, r"^job-[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+            self.assertLessEqual(len(name), 63)
+        self.assertNotEqual(self.job.instance_name("20261214-113545-" + "x" * 80), self.job.instance_name("20261214-113545-" + "x" * 81))
+
+    def test_submit_checks_the_machine(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            environment = dict(os.environ, JOBS_DIR=scratch, JOB_STORAGE="/nonexistent")
+            for arguments in (["--backend", "colab", "--machine", "e2-standard-8"], ["--backend", "gce", "--machine", "e2-standard-8"],
+                              ["--backend", "local", "--on-demand"], ["--backend", "colab", "--disk", "50"]):
+                done = subprocess.run([sys.executable, str(JOB), "submit", *arguments, "--", "true"], env=environment, capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0, arguments)
+                self.assertIn("job submit:", done.stderr)
+
+
 class Client(unittest.TestCase):
     """The workstation command's --worktree: which revision and which patch stand for a working tree. No node is contacted."""
 
