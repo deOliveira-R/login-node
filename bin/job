@@ -437,9 +437,10 @@ class Colab:
         #   and let it try again, ALLOCATE_ATTEMPTS times at most.
         # - "precondition failed": too many sessions open (it took a fourth only sometimes while three of ours
         #   were open, 2026-12-14). Asking every minute cannot help and is the hammering to avoid: wait until
-        #   one of our sessions has ended, or CROWDED_RECHECK seconds, and ask then. This wait is not counted:
-        #   the run is in a queue behind our own runs, as it would be with a smaller cap.
-        attempt = 0
+        #   one of our sessions has ended, or CROWDED_RECHECK seconds, and ask then. These waits are counted
+        #   apart: the run is in a queue behind our own runs, as it would be with a smaller cap. They have a
+        #   bound too, because Colab says the same words for an accelerator it will not give at all.
+        attempt = crowded = 0
         while True:
             position = self.path.stat().st_size
             with open(JOBS / "colab-new.lock", "w") as lock:       # one creation at a time: the CLI keeps its sessions in one file
@@ -456,7 +457,8 @@ class Colab:
                 stream.seek(position)
                 said = stream.read()
             others = [session for session in colab_sessions() if session.startswith(SESSION_PREFIX) and session != self.session]
-            if b"precondition failed" in said and others:
+            if b"precondition failed" in said and others and crowded < ALLOCATE_ATTEMPTS:
+                crowded += 1
                 self.log.write(f"[job] Colab opens no more sessions while {len(others)} of ours are open; waiting for one to end\n".encode())
                 self.log.flush()
                 waited = 0
@@ -466,7 +468,7 @@ class Colab:
                 continue
             attempt += 1
             if attempt >= ALLOCATE_ATTEMPTS:
-                raise AllocationRefused(f"Colab refused to allocate a runtime {ALLOCATE_ATTEMPTS} times")
+                raise AllocationRefused(f"Colab refused to allocate a {self.machine} runtime {attempt} times" + (f", after {crowded} waits for a session of ours to end" if crowded else ""))
             self.log.write(f"[job] no runtime (attempt {attempt} of {ALLOCATE_ATTEMPTS}); asking again in {ALLOCATE_COOLDOWN} s\n".encode())
             self.log.flush()
             time.sleep(ALLOCATE_COOLDOWN)

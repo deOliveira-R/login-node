@@ -532,13 +532,13 @@ class ColabBackend(JobCase):
 
     def test_a_full_account_is_waited_for_and_not_counted_as_refusals(self):
         (self.colab / "job-another-run").mkdir()
-        (self.colab / "refuse").write_text("crowded\ncrowded\ncrowded\ncrowded\n")       # more than the attempts allowed
+        (self.colab / "refuse").write_text("crowded\ncrowded\ncrowded\n")       # as many as the refusals of the other kind that fail a run
         try:
             run_id, state = self.colab_job("--", "true")
         finally:
             shutil.rmtree(self.colab / "job-another-run")
         self.assertEqual(state["state"], "finished", self.log(run_id))
-        self.assertEqual(self.log(run_id).count("waiting for one to end"), 4)
+        self.assertEqual(self.log(run_id).count("waiting for one to end"), 3)
         self.assertNotIn("no runtime (attempt", self.log(run_id))
 
     def test_other_refusals_are_asked_again_a_number_of_times_and_then_fail_the_run(self):
