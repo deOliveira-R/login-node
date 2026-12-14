@@ -11,3 +11,10 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   dispatcher, per-project setup). Nothing project-specific goes in `bootstrap.sh`.
 
 No credential is stored in this repository.
+
+## Access
+
+The node is reached over Tailscale only (`ssh USER@HOSTNAME`, Tailscale SSH).
+The project firewall admits SSH from Google's Identity-Aware Proxy range
+(`35.235.240.0/20`) as a fallback: `gcloud compute ssh --tunnel-through-iap`.
+There is no public SSH rule.
