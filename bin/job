@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """job: run a command on a compute runtime from the login node and follow it.
 
-    job submit [--name N] [--repo URL [--rev REV]] [--setup CMD] [--env K=V]...
-               [--upload FILE]... [--record CMD]... [--time-cap MINUTES]
-               [--cache KEY --cache-path PATH... [--cache-save]]
-               [--patch FILE] [--array N] [--retry]
-               [--high-mem] [--backend colab|local] -- COMMAND...
-    job ls                 the runs, oldest first, with their latest state
+    job submit [--name N] [--owner WHO] [--repo URL [--rev REV]] [--patch FILE]
+               [--setup CMD]... [--env K=V]... [--upload FILE]... [--record CMD]...
+               [--cache KEY --cache-path PATH... [--cache-save]]...
+               [--data NAME:PATH]... [--data-save NAME:PATH]...
+               [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
+               [--array N] [--retry] [--high-mem] [--backend colab|local]
+               (-- COMMAND... | --script FILE [-- ARGUMENTS...])
+    job ls [--mine | --owner WHO]
+                           the runs, oldest first, with their latest state
     job status ID          a run's spec, latest event and result, as JSON; for an
                            array, its members and their states
     job log [-f] ID        print a run's log (-f: follow it while it runs)
-    job cancel ID          stop a queued or running run (or every member of an
+    job peek ID [PATH] [-n LINES]
+                           while a run is going: the files it has written under
+                           $JOB_OUT so far, or the last lines of one of them
+    job cancel [--force] ID
+                           stop a queued or running run (or every member of an
                            array) and release its runtime
     job wait ID [--timeout MINUTES]
                            block until the run (or array) has ended; exit with
@@ -19,31 +26,56 @@
     job usage              Colab's compute-unit balance, and what runs have used
     job cache ls           the caches: size, when written, by which run, at which revision
     job cache rm KEY       delete a cache
+    job data ls            the datasets, likewise
+    job data put NAME DIR  store a directory's contents as a dataset
+    job data rm NAME       delete a dataset
     job sweep [--unknown]  stop Colab sessions whose run has ended (--unknown: also
                            sessions named job-* that no run here accounts for)
 
-A job is: clone REPO at REV (optional), run the setup command, run COMMAND in
+A job is: clone REPO at REV (optional), run the setup commands, run COMMAND in
 the checkout. Files the commands write under $JOB_OUT come back to
 ~/jobs/runs/ID/out/. `--upload` puts a file from the node beside the checkout;
 `--record` keeps a command's output (a tool version) with the result.
 
-`--cache KEY` restores the named paths from the cache of that name before the
-clone. A job only reads a cache unless it is given `--cache-save`, which
-writes the paths back after the command: so many jobs on different revisions
-can share one cache, and one chosen job (on the main branch, say) keeps it
-current. With a job bucket configured the cache is gs://BUCKET/cache/KEY.tar.gz
-and the runtime moves it itself; without one it is ~/jobs/cache/KEY.tar.gz on
-the node, moved through the Colab CLI (slow). Paths are relative to the work
-directory, where the checkout is `src`, or absolute. Cache the checkout
-together with its build directory (see lib/job_runner.py for why).
+`--script FILE` runs a file in place of COMMAND, with what follows `--` as its
+arguments: no quoting of a long shell line. It runs in the checkout, through
+its `#!` line if it has one, else with bash; $JOB_SCRIPT is where it is.
+
+Each `--setup` is one step, run under `bash -e -o pipefail`: it stops at a
+failing command, and the job stops with it (failed_stage setup, setup2, ...).
+Bash does not count a failure on the left of `&&` or `||`, so `a && b; c` goes
+on to `c` when `a` fails: give steps that must succeed a --setup each, or
+separate them with `;` or newlines.
+
+The command's environment is the runtime's without what a notebook kernel sets
+for itself (MPLBACKEND, PYTHONPATH and the like; result.json lists what was
+removed), plus the --env pairs and JOB_ID, JOB_ROOT, JOB_OUT.
+
+`--cache KEY` restores the paths named by the `--cache-path`s that follow it
+from the cache of that name, before the clone. A job may name several caches:
+a small one for a toolchain, one per build profile. A job only reads a cache
+unless `--cache-save` follows it, which writes its paths back after the
+command: so many jobs on different revisions can share one cache, and one
+chosen job (on the main branch, say) keeps it current. With a job bucket
+configured a cache is gs://BUCKET/cache/KEY.tar.gz and the runtime moves it
+itself; without one it is ~/jobs/cache/KEY.tar.gz on the node, moved through
+the Colab CLI (slow). Paths are relative to the work directory, where the
+checkout is `src`, or absolute; quote a `~` so that it is the runtime's home.
+Cache a checkout together with its build directory (see lib/job_runner.py for
+why).
+
+`--data NAME:PATH` unpacks the dataset NAME at PATH (relative to the work
+directory, or absolute) after the clone: input files the repository does not
+carry. Datasets live in the bucket as data/NAME.tar.gz. They are stored from a
+directory with `job data put`, or by a job given `--data-save NAME:PATH`, which
+stores that directory after its command succeeded. Other jobs only read them.
 
 `--rev` is a branch, a tag or a commit hash (short or full) on any branch or
 tag of the repository; a commit on none of them needs its full hash.
 
 `--patch FILE` applies a diff to the checkout after the clone, to run a tree
-that is not committed: make it with `git add -A && git diff --cached --binary
-HEAD` and give the commit it was made against as --rev. Its SHA-256 is kept in
-result.json. It cannot be combined with --cache-save.
+that is not committed (the workstation's `job submit --worktree DIR` makes it).
+Its SHA-256 is kept in result.json. A patched job saves no cache or dataset.
 
 `--array N` queues N runs of the same job, ID-t1 to ID-tN. Each has $JOB_TASK
 (1..N) and $JOB_TASKS (N) to choose its share of the work, its own runtime and
@@ -55,6 +87,24 @@ take the array's ID. The queue's cap still decides how many run at once.
 `--retry` queues the job once more (as ID-r1) if it fails for a reason that is
 not its own: the runtime or a transfer was lost. A failing command, a time cap
 and a refused allocation are never retried.
+
+`--checkpoint MINUTES` copies $JOB_OUT to the bucket at that interval while the
+job runs. If the runtime is then lost, the run's out/ is what the last
+checkpoint held (the event says output_from_checkpoint), not nothing.
+
+`--require-cpu PATTERN` ends the job at once, before any setup, when the
+runtime's CPU model does not match the pattern (exit code 75, wrong_machine in
+the event): for timings that must be compared like with like. Runtimes of one
+kind do not all have the same processor.
+
+result.json says what the machine was (CPU model, logical and physical cores,
+threads per core, memory, GPUs) and how the job used it: CPU seconds per
+stage, cores_used for the command (CPU seconds per second of wall time), the
+peak of memory in use and of load. The last event repeats the main ones.
+
+A run belongs to an owner: `--owner WHO`, or $JOB_OWNER in the environment of
+whoever submits. `job ls --mine` lists one's own; `job cancel` refuses another
+owner's run without --force. The queue itself is first come, first served.
 
 The job bucket is named in ~/.config/login-node/job-storage.env (JOB_BUCKET,
 JOB_BUCKET_ACCOUNT; see gce/job-storage.sh). For each run the node mints a
@@ -74,7 +124,7 @@ download the results, stop. The stop is in a `finally`, cancel goes through the
 same path, and a sweep after every run stops any session of ours left without
 an owner. The exit code recorded is the command's own.
 """
-import argparse, fcntl, json, os, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
+import argparse, fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 
 JOBS = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs"))
@@ -92,6 +142,17 @@ TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
 GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
 BALANCE_WARNING = float(os.environ.get("JOB_BALANCE_WARNING", 100))      # compute units; below it, say so
 TERMINAL = ("finished", "failed", "cancelled")
+OWNER = os.environ.get("JOB_OWNER") or None  # who is asking: a consumer's name, set once in its environment
+
+
+def plain(name: str) -> bool:
+    """A name that may go into file and object names: letters, digits, - _ ."""
+    return bool(name) and name.replace("-", "").replace("_", "").replace(".", "").isalnum() and not name.startswith(".")
+
+
+def caches_of(meta: dict) -> list[dict]:
+    """A run's caches; a run submitted before there could be several has one, under "cache"."""
+    return meta.get("caches") or ([meta["cache"]] if meta.get("cache") else [])
 
 
 class Cancelled(Exception):
@@ -106,7 +167,7 @@ def emit(meta: dict, state: str, **more) -> None:
     """Append one event line (a single short write under O_APPEND is atomic) and keep it as the run's state."""
     run = RUNS / meta["id"]
     event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": meta["id"], "state": state,
-             "name": meta["name"], "backend": meta["backend"], "log": str(run / "log"), **more}
+             "name": meta["name"], "backend": meta["backend"], "owner": meta.get("owner"), "log": str(run / "log"), **more}
     with open(EVENTS, "a") as stream:
         stream.write(json.dumps(event) + "\n")
     (run / "state.json").write_text(json.dumps(event) + "\n")
@@ -155,7 +216,7 @@ def array_settle(array_id: str) -> None:
     cancelled = [member for member, state in states.items() if state["state"] == "cancelled"]
     event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": array_id,
              "state": "failed" if failed else "cancelled" if cancelled else "finished",
-             "name": array["name"], "backend": array["backend"], "array": True, "tasks": len(states),
+             "name": array["name"], "backend": array["backend"], "owner": array.get("owner"), "array": True, "tasks": len(states),
              "failed": failed, "cancelled": cancelled,
              "compute_units": round(sum(state.get("compute_units", 0) for state in states.values()), 4)}
     with open(EVENTS, "a") as stream:
@@ -229,6 +290,13 @@ class Local:
     def stop(self) -> None:
         Path(f"{self.root}.token").unlink(missing_ok=True)
 
+    @staticmethod
+    def peek(run_id: str, path: str, local: Path) -> bool:
+        source = Path(f"{RUNS / run_id / 'root'}{path}")
+        if source.is_file():
+            shutil.copy2(source, local)
+        return source.is_file()
+
 
 class Colab:
     """One Colab session per run, named after it, stopped when the run ends however it ends."""
@@ -276,6 +344,16 @@ class Colab:
                 if self.colab("stop", "--session", self.session, timeout=120) == 0 or self.session not in colab_sessions():
                     return
                 time.sleep(5)
+
+
+    @staticmethod
+    def peek(run_id: str, path: str, local: Path) -> bool:
+        """Copy one file from the runtime of a running job. Files travel beside the kernel, so the job is not disturbed."""
+        return subprocess.run(["colab", "download", "--session", SESSION_PREFIX + run_id, COLAB_ROOT + path, str(local)],
+                              timeout=300, capture_output=True, stdin=subprocess.DEVNULL).returncode == 0 and local.exists()
+
+
+BACKENDS = {"colab": Colab, "local": Local}
 
 
 def colab_sessions() -> list[str]:
@@ -334,47 +412,106 @@ def enqueue(meta: dict) -> None:
 
 
 def shipped(meta: dict, run: Path) -> dict[str, Path]:
-    """The files a run folder holds for its runtime: uploads and the patch."""
-    return {name: run / name for name in ["upload." + upload for upload in meta["uploads"]] + (["patch"] if meta.get("patch") else [])}
+    """The files a run folder holds for its runtime: uploads, the patch and the script."""
+    return {name: run / name for name in ["upload." + upload for upload in meta["uploads"]]
+            + (["patch"] if meta.get("patch") else []) + (["script"] if meta.get("script") else [])}
+
+
+class CacheOption(argparse.Action):
+    """--cache KEY opens a cache; the --cache-path and --cache-save after it are that cache's.
+    (--cache-save before any --cache: every cache of the job is saved.)"""
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        caches = namespace.caches = getattr(namespace, "caches", None) or []
+        if option_string == "--cache":
+            caches.append({"key": value, "paths": [], "save": bool(getattr(namespace, "save_every_cache", False))})
+        elif option_string == "--cache-path":
+            if not caches:
+                parser.error("--cache-path comes after the --cache KEY it belongs to")
+            caches[-1]["paths"].append(value)
+        elif caches:
+            caches[-1]["save"] = True
+        else:
+            namespace.save_every_cache = True
+
+
+def named_paths(pairs: list[str], option: str) -> list[dict]:
+    """NAME:PATH pairs of --data and --data-save."""
+    found = []
+    for pair in pairs:
+        name, _, path = pair.partition(":")
+        if not plain(name) or not path:
+            sys.exit(f"job submit: {option} wants NAME:PATH (NAME of letters, digits, - _ .), got {pair!r}")
+        found.append({"name": name, "path": path})
+    return found
 
 
 def submit(options) -> None:
     command = options.command[1:] if options.command[:1] == ["--"] else options.command
-    if not command:
-        sys.exit("job submit: give the command after --")
+    if not command and not options.script:
+        sys.exit("job submit: give the command after --, or a --script")
     if (options.rev or options.patch) and not options.repo:
         sys.exit("job submit: --rev and --patch need --repo")
-    if bool(options.cache) != bool(options.cache_path) or (options.cache and not options.cache.replace("-", "").replace("_", "").replace(".", "").isalnum()):
-        sys.exit("job submit: --cache KEY (letters, digits, - _ .) goes with at least one --cache-path")
-    if options.patch and options.cache_save:
-        sys.exit("job submit: a patched tree must not be saved as the cache; drop --cache-save")
+    caches = getattr(options, "caches", None) or []
+    for cache in caches:
+        if not plain(cache["key"]) or not cache["paths"]:
+            sys.exit("job submit: --cache KEY (letters, digits, - _ .) is followed by at least one --cache-path")
+    if len({cache["key"] for cache in caches}) != len(caches):
+        sys.exit("job submit: the same --cache KEY twice")
+    if options.patch and (any(cache["save"] for cache in caches) or options.data_save):
+        sys.exit("job submit: a patched tree must not be saved as a cache or a dataset; drop --cache-save and --data-save")
     if options.array is not None and not 1 <= options.array <= 64:
         sys.exit("job submit: --array takes a number of tasks from 1 to 64")
+    bucket = storage().get("JOB_BUCKET")
+    data, data_save = named_paths(options.data, "--data"), named_paths(options.data_save, "--data-save")
+    if (data or data_save or options.checkpoint) and not bucket:
+        sys.exit("job submit: --data, --data-save and --checkpoint need the job bucket, and this node has none configured")
+    if options.require_cpu:
+        try:
+            re.compile(options.require_cpu)
+        except re.error as error:
+            sys.exit(f"job submit: --require-cpu is not a pattern: {error}")
+    owner = options.owner or OWNER
+    if owner and not plain(owner):
+        sys.exit("job submit: an owner is a short name of letters, digits, - _ .")
     files = {"upload." + path.name: path for path in (Path(path).resolve(strict=True) for path in options.upload)}
     if options.patch:
         files["patch"] = Path(options.patch).resolve(strict=True)
+    if options.script:
+        files["script"] = Path(options.script).resolve(strict=True)
     environment = dict(pair.split("=", 1) if "=" in pair else sys.exit(f"job submit: --env wants KEY=VALUE, got {pair!r}") for pair in options.env)
-    name = options.name or (Path(options.repo).stem if options.repo else Path(command[0]).stem)
-    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + "".join(c if c.isalnum() or c in "-_." else "-" for c in name)
-    meta = {"id": run_id, "name": name, "backend": options.backend, "high_mem": options.high_mem,
+    shown = command[0] if len(command) == 1 else shlex.join(command)
+    if options.script:
+        shown = shlex.join([Path(options.script).name, *command])
+    name = options.name or (Path(options.repo).stem if options.repo else Path(options.script or command[0]).stem)
+    stem = time.strftime("%Y%m%d-%H%M%S") + "-" + "".join(c if c.isalnum() or c in "-_." else "-" for c in name)
+    meta = {"id": stem, "name": name, "owner": owner, "backend": options.backend, "high_mem": options.high_mem,
             "repo": options.repo, "rev": options.rev, "setup": options.setup,
-            "command": command[0] if len(command) == 1 else shlex.join(command),
+            "command": shown, "script": Path(options.script).name if options.script else None, "script_args": command if options.script else [],
             "env": environment, "uploads": [path.name for path in map(Path, options.upload)], "record": options.record,
-            "time_cap_minutes": options.time_cap, "bucket": storage().get("JOB_BUCKET"),
-            "cache": {"key": options.cache, "paths": options.cache_path, "save": options.cache_save} if options.cache else None,
+            "time_cap_minutes": options.time_cap, "bucket": bucket, "caches": caches,
+            "data": data, "data_save": data_save, "require_cpu": options.require_cpu, "checkpoint_minutes": options.checkpoint,
             "patch": bool(options.patch), "retry": options.retry}
-    if options.array is None:
-        create_run(meta, files)
-        enqueue(meta)
+    ARRAYS.mkdir(exist_ok=True)
+    for attempt in range(1, 100):       # two submissions of one name in one second: the folder decides who has the id
+        run_id = stem if attempt == 1 else f"{stem}-{attempt}"
+        members = [dict(meta, id=run_id)] if options.array is None else [
+            dict(meta, id=f"{run_id}-t{task}", array={"id": run_id, "task": task, "tasks": options.array}) for task in range(1, options.array + 1)]
+        if (RUNS / run_id).exists() or (ARRAYS / (run_id + ".json")).exists():
+            continue
+        try:
+            create_run(members[0], files)
+        except FileExistsError:
+            continue
+        break
     else:
-        members = [dict(meta, id=f"{run_id}-t{task}", array={"id": run_id, "task": task, "tasks": options.array})
-                   for task in range(1, options.array + 1)]
-        ARRAYS.mkdir(exist_ok=True)       # the member list exists before any member can end
-        array_write({"id": run_id, "name": name, "backend": options.backend, "members": [member["id"] for member in members]})
-        for member in members:
-            create_run(member, files)
-        for member in members:
-            enqueue(member)
+        sys.exit("job submit: no free run id")
+    if options.array is not None:       # the member list exists before any member is queued, so before any can end
+        array_write({"id": run_id, "name": name, "owner": owner, "backend": options.backend, "members": [member["id"] for member in members]})
+    for member in members[1:]:
+        create_run(member, files)
+    for member in members:
+        enqueue(member)
     print(run_id)
     if options.backend == "colab":
         try:        # the balance the last run saw; asking Colab here would slow every submit
@@ -408,7 +545,7 @@ def run(options) -> None:
     began = time.monotonic()
     code, state, more = 1, "failed", {}
     with open(directory / "log", "ab") as log:
-        backend = (Colab if meta["backend"] == "colab" else Local)(meta, directory, log)
+        backend = BACKENDS[meta["backend"]](meta, directory, log)
         try:
             emit(meta, "started")
             backend.start()
@@ -417,6 +554,8 @@ def run(options) -> None:
                 backend.put(directory / ("upload." + name), ".upload." + name)
             if meta.get("patch"):
                 backend.put(directory / "patch", ".patch")
+            if meta.get("script"):
+                backend.put(directory / "script", ".script")
             renewal = threading.Event()
             if meta.get("bucket"):
                 account = storage()["JOB_BUCKET_ACCOUNT"]
@@ -429,18 +568,19 @@ def run(options) -> None:
                         except Exception as error:      # the next round may succeed; the job goes on meanwhile
                             log.write(f"[job] the bucket token was not renewed: {error}\n".encode())
                 threading.Thread(target=renew, daemon=True).start()
-            cache = CACHE / (meta["cache"]["key"] + ".tar.gz") if meta.get("cache") and not meta.get("bucket") else None
-            if cache and cache.exists():
-                clock = time.monotonic()
-                piece = directory / "cache.part"
-                with open(cache, "rb") as whole:        # opened once: a save replacing the archive meanwhile cannot mix two versions
-                    number = 0
-                    while data := whole.read(CHUNK):
-                        piece.write_bytes(data)
-                        backend.put(piece, f".cache.tar.gz.part{number:04d}")
-                        number += 1
-                piece.unlink(missing_ok=True)
-                more["cache_upload_seconds"] = round(time.monotonic() - clock, 1)
+            kept = [] if meta.get("bucket") else caches_of(meta)      # caches this node keeps and moves itself
+            for cache in kept:
+                archive = CACHE / (cache["key"] + ".tar.gz")
+                if archive.exists():
+                    clock, piece = time.monotonic(), directory / "cache.part"
+                    with open(archive, "rb") as whole:      # opened once: a save replacing the archive meanwhile cannot mix two versions
+                        number = 0
+                        while data := whole.read(CHUNK):
+                            piece.write_bytes(data)
+                            backend.put(piece, f".cache.{cache['key']}.tar.gz.part{number:04d}")
+                            number += 1
+                    piece.unlink(missing_ok=True)
+                    more["cache_upload_seconds"] = round(more.get("cache_upload_seconds", 0) + time.monotonic() - clock, 1)
             limit = (meta["time_cap_minutes"] + GUARD_MINUTES) * 60 if meta["time_cap_minutes"] else None
             try:
                 executed = backend.execute(limit)
@@ -450,25 +590,34 @@ def run(options) -> None:
                 result = json.loads((directory / "result.json").read_text())
                 code = result["exit_code"]
                 more.update({key: result[key] for key in ("failed_stage", "timed_out") if result.get(key)})
-                if result.get("cache_parts"):
+                machine, command = result.get("machine", {}), result.get("stages", {}).get("command", {})
+                more.update({key: value for key, value in (("cpu_model", machine.get("cpu_model")), ("gpus", machine.get("gpus")),
+                                                           ("cores_used", command.get("cores_used")),
+                                                           ("peak_memory_mb", (result.get("peak") or {}).get("memory_used_mb"))) if value})
+                for cache in kept:
+                    parts = result.get("caches", {}).get(cache["key"], {}).get("save", {}).get("parts")
+                    if not parts:
+                        continue
                     CACHE.mkdir(exist_ok=True)
                     partial, piece, clock = CACHE / f".{meta['id']}.partial", directory / "cache.part", time.monotonic()
                     with open(partial, "wb") as whole:
-                        fetched = all(backend.get(f".cache.tar.gz.part{number:04d}", piece) and whole.write(piece.read_bytes())
-                                      for number in range(result["cache_parts"]))
+                        fetched = all(backend.get(f".cache.{cache['key']}.tar.gz.part{number:04d}", piece) and whole.write(piece.read_bytes())
+                                      for number in range(parts))
                     piece.unlink(missing_ok=True)
                     if fetched:
-                        partial.replace(cache)      # atomic: a job starting now sees the old archive or the new one
-                        more["cache_download_seconds"] = round(time.monotonic() - clock, 1)
+                        partial.replace(CACHE / (cache["key"] + ".tar.gz"))     # atomic: a job starting now sees the old archive or the new one
+                        more["cache_download_seconds"] = round(more.get("cache_download_seconds", 0) + time.monotonic() - clock, 1)
                     else:
                         partial.unlink(missing_ok=True)
-                        more["note"] = "the cache could not be fetched; the previous one is kept"
+                        more["note"] = "a cache could not be fetched; the previous one is kept"
                 if backend.get(".out.tar.gz", directory / "out.tar.gz"):
                     with tarfile.open(directory / "out.tar.gz") as archive:
                         archive.extractall(directory / "out", filter="data")
                     (directory / "out.tar.gz").unlink()
                 else:
                     more["note"] = "the output directory could not be fetched"
+                if code == 75 and result.get("failed_stage") == "require":
+                    more["wrong_machine"] = True
             else:       # the runner never reported: the runtime or the connection failed, not the command
                 code, more = executed or 1, {"infrastructure": True, "note": "no result came back from the runtime"}
             state = "finished" if code == 0 else "failed"
@@ -484,6 +633,11 @@ def run(options) -> None:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)       # nothing may interrupt the release of the runtime
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             backend.stop()
+            if meta.get("checkpoint_minutes") and meta.get("bucket"):
+                try:
+                    more.update(checkpoint_settle(meta, directory))
+                except Exception as error:
+                    more["note"] = (more.get("note", "") + f"; checkpoint: {error}").lstrip("; ")
             seconds = round(time.monotonic() - began, 1)
             if meta["backend"] == "colab":
                 more["compute_units"] = round(seconds / 3600 * CU_PER_HOUR[meta["high_mem"]], 4)
@@ -509,6 +663,20 @@ def run(options) -> None:
                 except Exception:
                     pass
     sys.exit(code)
+
+
+def checkpoint_settle(meta: dict, directory: Path) -> dict:
+    """After a run that checkpointed: if its output did not come back, take the last checkpoint
+    from the bucket; either way remove the checkpoint, which has served."""
+    name, archive, found = f"gs://{meta['bucket']}/runs/{meta['id']}/out.tar.gz", directory / "checkpoint.tar.gz", {}
+    if not (directory / "out").is_dir():
+        if subprocess.run(["gcloud", "storage", "cp", "--quiet", name, str(archive)], capture_output=True, timeout=1800).returncode == 0:
+            with tarfile.open(archive) as packed:
+                packed.extractall(directory / "out", filter="data")
+            archive.unlink()
+            found = {"output_from_checkpoint": True}
+    subprocess.run(["gcloud", "storage", "rm", "--quiet", name], capture_output=True, timeout=300)
+    return found
 
 
 def cancel_run(run_id: str) -> None:
@@ -538,6 +706,12 @@ def cancel_run(run_id: str) -> None:
 
 def cancel(options) -> None:
     array = array_of(options.id)
+    if not array and not (RUNS / options.id).is_dir():
+        sys.exit(f"job cancel: no run or array {options.id}")
+    owner = (array or json.loads((RUNS / options.id / "meta.json").read_text())).get("owner")
+    if owner and owner != OWNER and not options.force:
+        sys.exit(f"job cancel: {options.id} belongs to {owner}" + (f", and you are {OWNER}" if OWNER else " (JOB_OWNER is not set here)")
+                 + "; --force cancels it all the same")
     live = [run_id for run_id in (array["members"] if array else [options.id]) if state_of(run_id).get("state") not in TERMINAL]
     if not live:
         sys.exit(f"{options.id} has already ended")
@@ -582,6 +756,69 @@ def cache(options) -> None:
         print(f"{key:28} {size / 1e6:9.0f} MB  {written}  {run_id} {rev}")
 
 
+def data(options) -> None:
+    """Datasets: named archives of input files in the bucket, which jobs copy in with --data NAME:PATH."""
+    bucket = storage().get("JOB_BUCKET")
+    if not bucket:
+        sys.exit("job data: this node has no job bucket configured")
+    if options.verb == "ls":
+        listed = subprocess.run(["gcloud", "storage", "objects", "list", f"gs://{bucket}/data/*.tar.gz", "--format=json"], capture_output=True, text=True)
+        for item in json.loads(listed.stdout or "[]"):
+            notes = item.get("custom_fields") or item.get("metadata") or {}
+            print(f"{item['name'][len('data/'):-len('.tar.gz')]:28} {int(item['size']) / 1e6:9.0f} MB  "
+                  f"{str(item.get('update_time') or item.get('updated'))[:19]}  {notes.get('job', '')} {notes.get('rev', '')[:10]}")
+        return
+    if not options.name or not plain(options.name):
+        sys.exit(f"job data {options.verb}: which NAME (letters, digits, - _ .)?")
+    name = f"gs://{bucket}/data/{options.name}.tar.gz"
+    if options.verb == "rm":
+        sys.exit(subprocess.run(["gcloud", "storage", "rm", name]).returncode)
+    source = Path(options.directory or "").resolve()
+    if not options.directory or not source.is_dir():
+        sys.exit("job data put NAME DIRECTORY: the directory whose contents become the dataset")
+    JOBS.mkdir(exist_ok=True)
+    archive = JOBS / f".data-{options.name}-{os.getpid()}.tar.gz"
+    try:
+        subprocess.run(["tar", "-I", "pigz -1" if shutil.which("pigz") else "gzip -1", "-cf", str(archive), "-C", str(source), "."], check=True)
+        sys.exit(subprocess.run(["gcloud", "storage", "cp", "--quiet", str(archive), name]).returncode)
+    finally:
+        archive.unlink(missing_ok=True)
+
+
+def peek(options) -> None:
+    """Look inside a running job: what it has written under $JOB_OUT so far, or the end of one of those files."""
+    run = RUNS / options.id
+    if not run.is_dir():
+        sys.exit(f"job peek: no run {options.id}" + (" (an array: name one of its members)" if array_of(options.id) else ""))
+    if options.path and ".." in Path(options.path).parts:
+        sys.exit("job peek: a path inside the output folder")
+    lines = options.lines
+    if state_of(options.id).get("state") in TERMINAL or (run / "out").is_dir():      # ended: what came back is here
+        if not options.path:
+            for path in sorted((run / "out").rglob("*")):
+                if path.is_file():
+                    print(f"{path.stat().st_size:>12}  {path.relative_to(run / 'out')}")
+            return
+        local = run / "out" / options.path
+        if not local.is_file():
+            sys.exit(f"job peek: {options.id} wrote no file {options.path}")
+    else:
+        meta = json.loads((run / "meta.json").read_text())
+        local = run / "peek"
+        fetch = getattr(BACKENDS[meta["backend"]], "peek")
+        if not fetch(options.id, "/out/" + options.path if options.path else ".files", local):
+            sys.exit(f"job peek: {'no file ' + options.path if options.path else 'nothing to show'} on the runtime of {options.id} yet")
+        if not options.path:
+            sys.stdout.write(local.read_text(errors="replace"))
+            local.unlink()
+            return
+    with open(local, "rb") as stream:
+        stream.seek(max(local.stat().st_size - 200 * 1024, 0))
+        sys.stdout.write("\n".join(stream.read().decode(errors="replace").splitlines()[-lines:]) + "\n")
+    if local == run / "peek":
+        local.unlink()
+
+
 def latest_states() -> dict[str, dict]:
     states = {}
     if EVENTS.exists():
@@ -593,9 +830,14 @@ def latest_states() -> dict[str, dict]:
 
 
 def ls(options) -> None:
+    mine = options.owner or (OWNER if options.mine else None)
+    if options.mine and not mine:
+        sys.exit("job ls --mine: JOB_OWNER is not set here")
     for run_id, event in latest_states().items():
+        if mine and event.get("owner") != mine:
+            continue
         detail = f"exit={event['exit_code']} {event.get('seconds', '')}s" if "exit_code" in event else ""
-        print(f"{run_id:44} {event['backend']:6} {event['state']:10} {detail}")
+        print(f"{run_id:44} {event['backend']:6} {event['state']:10} {detail:22} {event.get('owner') or ''}".rstrip())
 
 
 def status(options) -> None:
@@ -674,20 +916,28 @@ def main() -> None:
     s = commands.add_parser("submit"); s.set_defaults(action=submit)
     s.add_argument("--name"); s.add_argument("--backend", choices=("colab", "local"), default="colab")
     s.add_argument("--high-mem", action="store_true")
-    s.add_argument("--repo"); s.add_argument("--rev"); s.add_argument("--setup")
+    s.add_argument("--owner"); s.add_argument("--repo"); s.add_argument("--rev")
+    s.add_argument("--setup", action="append", default=[], metavar="CMD"); s.add_argument("--script", metavar="FILE")
+    s.add_argument("--data", action="append", default=[], metavar="NAME:PATH")
+    s.add_argument("--data-save", action="append", default=[], metavar="NAME:PATH")
+    s.add_argument("--require-cpu", metavar="PATTERN"); s.add_argument("--checkpoint", type=float, metavar="MINUTES")
     s.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
     s.add_argument("--upload", action="append", default=[], metavar="FILE")
     s.add_argument("--record", action="append", default=[], metavar="CMD")
     s.add_argument("--time-cap", type=float, metavar="MINUTES")
     s.add_argument("--array", type=int, metavar="N"); s.add_argument("--patch", metavar="FILE")
     s.add_argument("--retry", action="store_true")
-    s.add_argument("--cache", metavar="KEY"); s.add_argument("--cache-path", action="append", default=[], metavar="PATH")
-    s.add_argument("--cache-save", action="store_true")
+    s.add_argument("--cache", action=CacheOption, metavar="KEY"); s.add_argument("--cache-path", action=CacheOption, metavar="PATH")
+    s.add_argument("--cache-save", action=CacheOption, nargs=0)
     s.add_argument("--no-cache-save", action="store_true", help=argparse.SUPPRESS)      # the default now; accepted for old callers
     s.add_argument("command", nargs=argparse.REMAINDER)
-    commands.add_parser("ls").set_defaults(action=ls)
-    for name, action in (("status", status), ("cancel", cancel)):
-        p = commands.add_parser(name); p.set_defaults(action=action); p.add_argument("id")
+    p = commands.add_parser("ls"); p.set_defaults(action=ls); p.add_argument("--mine", action="store_true"); p.add_argument("--owner")
+    p = commands.add_parser("status"); p.set_defaults(action=status); p.add_argument("id")
+    p = commands.add_parser("cancel"); p.set_defaults(action=cancel); p.add_argument("id"); p.add_argument("--force", action="store_true")
+    p = commands.add_parser("peek"); p.set_defaults(action=peek); p.add_argument("id"); p.add_argument("path", nargs="?")
+    p.add_argument("-n", "--lines", type=int, default=40)
+    p = commands.add_parser("data"); p.set_defaults(action=data)
+    p.add_argument("verb", choices=("ls", "put", "rm")); p.add_argument("name", nargs="?"); p.add_argument("directory", nargs="?")
     l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("-f", "--follow", action="store_true"); l.add_argument("id")
     commands.add_parser("watch").set_defaults(action=watch)
     commands.add_parser("usage").set_defaults(action=usage)

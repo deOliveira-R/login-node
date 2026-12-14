@@ -6,7 +6,7 @@
 # appends one line to ~/jobs/events.jsonl.
 set -euo pipefail
 PUEUE_VERSION=${PUEUE_VERSION:-v4.0.5}
-COLAB_PARALLEL=${COLAB_PARALLEL:-2}
+COLAB_PARALLEL=${COLAB_PARALLEL:-4}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 bin="$HOME/.local/bin"; mkdir -p "$bin" "$HOME/jobs"
 export PATH="$bin:$PATH" XDG_RUNTIME_DIR="/run/user/$(id -u)"

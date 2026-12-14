@@ -13,29 +13,49 @@ computation runs elsewhere (Colab runtimes, GCE workers).
 - `bin/job` runs a command on a compute runtime and records what happens to it:
 
   ```
-  job submit --repo URL --rev REV [--setup CMD] [--env K=V] [--high-mem]
-             [--time-cap MINUTES] [--cache KEY --cache-path PATH [--cache-save]]
-             [--patch FILE] [--array N] [--retry] -- COMMAND
-  job ls | status ID | log [-f] ID | cancel ID | watch | sweep | cache ls
+  job submit --repo URL --rev REV [--setup CMD]... [--env K=V] [--high-mem]
+             [--cache KEY --cache-path PATH [--cache-save]]... [--data NAME:PATH]
+             [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
+             [--patch FILE] [--array N] [--retry] [--owner WHO]
+             (-- COMMAND | --script FILE [-- ARGUMENTS])
+  job ls | status ID | log [-f] ID | peek ID [PATH] | wait ID | cancel ID
+  job watch | usage | sweep | cache ls | data ls | data put NAME DIR
   ```
 
-  A job clones the repository at the revision, runs the setup command and
-  then the command in the checkout. Files written under `$JOB_OUT` come back
-  to `~/jobs/runs/ID/out/`; `result.json` beside it holds the exit code, the
-  time of each stage, the machine (CPU model, cores, load average at start
-  and end) and the output of every `--record` command. `--cache` restores the
-  named paths from an archive kept between jobs (in the job bucket when one
-  is configured, otherwise in `~/jobs/cache/`); only a job given
-  `--cache-save` writes it back. `job cache ls` and `job cache rm KEY`
-  manage the archives. `--patch` applies a diff on top of the revision, to
-  run a tree that is not committed. `--array N` queues N runs told apart by
-  `$JOB_TASK` and writes one more event, under the array's id, when the last
-  one ends: the single verdict, with the members that failed. `--retry`
-  queues a job once more if the runtime or a transfer was lost, never when
-  the command itself failed. Every state
-  change is one JSON line in `~/jobs/events.jsonl`, the single place a person
-  or an agent watches. `job --help` has the details; `lib/job_runner.py` is
-  the part that runs on the runtime. `modules/job.sh` installs it.
+  A job clones the repository at the revision, runs the setup commands and
+  then the command (or a script file) in the checkout. Files written under
+  `$JOB_OUT` come back to `~/jobs/runs/ID/out/`; `result.json` beside it holds
+  the exit code, the time and CPU seconds of each stage, the machine (CPU
+  model, logical and physical cores, memory, GPUs), how full the job made it
+  (cores used, peak memory) and the output of every `--record` command.
+
+  - Each `--setup` is one step and stops at its first failing command.
+  - `--cache` restores the paths that follow it from an archive kept between
+    jobs (in the job bucket when one is configured, otherwise in
+    `~/jobs/cache/`); a job may name several, and only a cache followed by
+    `--cache-save` is written back. `job cache ls` and `job cache rm KEY`
+    manage them.
+  - `--data NAME:PATH` unpacks a named dataset from the bucket: input files
+    the repository does not carry. `job data put NAME DIR` stores one.
+  - `--patch` applies a diff on top of the revision, to run a tree that is
+    not committed.
+  - `--array N` queues N runs told apart by `$JOB_TASK` and writes one more
+    event, under the array's id, when the last one ends: the single verdict,
+    with the members that failed.
+  - `--retry` queues a job once more if the runtime or a transfer was lost,
+    never when the command itself failed. `--checkpoint MINUTES` copies the
+    output to the bucket while the job runs, so that a lost runtime leaves
+    what it had written.
+  - `--require-cpu PATTERN` ends a job at once on a runtime with another
+    processor: runtimes of one kind are not all the same machine.
+  - `job peek ID [PATH]` shows what a running job has written so far.
+  - A run has an owner (`--owner`, or `$JOB_OWNER`); `job ls --mine` lists
+    one's own and `job cancel` refuses another's without `--force`.
+
+  Every state change is one JSON line in `~/jobs/events.jsonl`, the single
+  place a person or an agent watches. `job --help` has the details;
+  `lib/job_runner.py` is the part that runs on the runtime. `modules/job.sh`
+  installs it.
 
   On Colab a run owns one session from creation to release. The release is
   in a `finally`, `job cancel` goes through the same path, a refused
@@ -49,13 +69,14 @@ computation runs elsewhere (Colab runtimes, GCE workers).
 - `client/job` is the same command for a workstation: link it into a
   directory on the PATH and name the node in
   `~/.config/login-node/client.env` (`JOB_NODE=user@host`). It runs `job` on
-  the node over ssh, copies `--patch` and `--upload` files there first, and
+  the node over ssh, copies `--patch`, `--upload` and `--script` files there first, and
   adds two things: `job fetch ID [DEST]` brings a run's log, result and
   output back, and `job submit --worktree DIR` runs a working tree as it is,
   local commits and uncommitted files included, by sending the newest pushed
   commit as the revision and everything after it as a patch.
 - `tests/` is the suite: `job` on the local backend (no Colab runtime is
-  asked for), the runner, and the client's worktree logic.
+  asked for), the runner (against a stand-in for the bucket too), and the
+  client's worktree logic.
   `tests/on-node.sh user@host` runs it on the node from a working copy,
   before that copy is deployed.
 - `modules/pueue.sh` installs [pueue](https://github.com/Nukesor/pueue), the

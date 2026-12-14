@@ -4,14 +4,15 @@
     job submit [the node's options] [--worktree DIR] -- COMMAND
     job fetch ID [DEST]    bring a run's log, result.json and out/ here
                            (DEST/ID/, default ./job-results/ID/; an array: every member)
+    job data put NAME DIR  store a directory of this machine as a dataset
     job ...                anything else goes to the node as it is:
-                           ls, status, log, wait, cancel, watch, usage, cache
+                           ls, status, log, peek, wait, cancel, watch, usage, cache, data
 
 The node is named in ~/.config/login-node/client.env as JOB_NODE=user@host (or
 in $JOB_NODE). Install by linking this file into a directory on the PATH.
 
-Files named by --patch and --upload are local: they are copied to the node
-first. --worktree DIR runs a working tree as it is now, committed or not:
+Files named by --patch, --upload and --script are local: they are copied to
+the node first. $JOB_OWNER, when set here, says on the node who is asking. --worktree DIR runs a working tree as it is now, committed or not:
 
   - the revision is the newest commit of the tree's history that is on the
     remote (HEAD itself when it is pushed), so nothing has to be pushed;
@@ -20,7 +21,8 @@ first. --worktree DIR runs a working tree as it is now, committed or not:
   - the repository is the tree's `origin`, unless --repo is given.
 
 The tree and its index are left untouched: the diff is made with a temporary
-index. Files git ignores are not part of it.
+index. Files git ignores are not part of it, nor are untracked links that
+point outside the tree; the untracked files that do travel are listed.
 """
 import os, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -29,6 +31,7 @@ REMOTE = 'export PATH=$HOME/.local/bin:$PATH XDG_RUNTIME_DIR=/run/user/$(id -u);
 # For testing a copy of the tool that is not the installed one: the command to run on the node, and its jobs directory.
 COMMAND = os.environ.get("JOB_REMOTE_COMMAND", "job")
 JOBS = os.environ.get("JOB_REMOTE_JOBS", "jobs")
+LOCAL_FILES = ("--patch", "--upload", "--script")      # submit options whose value is a file on this machine
 
 
 def node() -> str:
@@ -42,7 +45,8 @@ def node() -> str:
 
 
 def ssh(command: str, capture: bool = False, tty: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(["ssh", *(["-t"] if tty else []), node(), REMOTE + command], capture_output=capture, text=True)
+    owner = f"export JOB_OWNER={shlex.quote(os.environ['JOB_OWNER'])}; " if os.environ.get("JOB_OWNER") else ""    # who is asking
+    return subprocess.run(["ssh", *(["-t"] if tty else []), node(), REMOTE + owner + command], capture_output=capture, text=True)
 
 
 def git(tree: Path, *arguments: str, environment: dict | None = None, binary: bool = False):
@@ -54,7 +58,7 @@ def git(tree: Path, *arguments: str, environment: dict | None = None, binary: bo
 
 def worktree(tree: Path, repo: str | None, rev: str | None) -> tuple[str, str, bytes]:
     """The repository, the pushed revision and the patch that together are this working tree."""
-    git(tree, "rev-parse", "--show-toplevel")
+    tree = Path(git(tree, "rev-parse", "--show-toplevel"))
     if repo is None:
         repo = git(tree, "remote", "get-url", "origin")
         if repo.startswith("git@"):                 # the runtime clones without a key: use the public address
@@ -72,7 +76,18 @@ def worktree(tree: Path, repo: str | None, rev: str | None) -> tuple[str, str, b
         index = Path(scratch) / "index"
         shutil.copy2(git(tree, "rev-parse", "--path-format=absolute", "--git-path", "index"), index)
         environment = dict(os.environ, GIT_INDEX_FILE=str(index))
+        untracked = [name for name in git(tree, "ls-files", "--others", "--exclude-standard", "-z", environment=environment).split("\0") if name]
         git(tree, "add", "--all", environment=environment)
+        # A link to somewhere outside the tree (an environment shared with another checkout, say) is this
+        # machine's business: on the runtime it would point at nothing, in the way of what the job builds there.
+        outside = [name for name in untracked if (tree / name).is_symlink() and not (tree / name).resolve().is_relative_to(tree.resolve())]
+        if outside:
+            git(tree, "rm", "--cached", "--quiet", "--", *outside, environment=environment)
+            print("job: left out, links to outside the tree: " + " ".join(outside), file=sys.stderr)
+        travelling = [name for name in untracked if name not in outside]
+        if travelling:
+            print(f"job: {len(travelling)} untracked file{'s' * (len(travelling) > 1)} travel{'s' * (len(travelling) == 1)} with the patch: "
+                  + " ".join(travelling[:20]) + (" ..." if len(travelling) > 20 else ""), file=sys.stderr)
         patch = git(tree, "diff", "--cached", "--binary", rev, environment=environment, binary=True)
     return repo, rev, patch
 
@@ -87,7 +102,7 @@ def submit(arguments: list[str]) -> int:
     while position < len(options):
         word = options[position]
         name, _, attached = word.partition("=")
-        if name in values or name in ("--patch", "--upload"):
+        if name in values or name in LOCAL_FILES:
             value = attached if attached else options[position + 1] if position + 1 < len(options) else sys.exit(f"job: {name} needs a value")
             position += 1 if attached else 2
             if name == "--worktree":
@@ -96,7 +111,7 @@ def submit(arguments: list[str]) -> int:
             if name in values:
                 values[name] = value
             kept += [name, value]
-            if name in ("--patch", "--upload"):
+            if name in LOCAL_FILES:
                 local.append((len(kept) - 1, Path(value)))
             continue
         kept.append(word)
@@ -137,6 +152,22 @@ def submit(arguments: list[str]) -> int:
             ssh("rm -rf " + shlex.quote(incoming), capture=True)
 
 
+def data_put(arguments: list[str]) -> int:
+    """job data put NAME DIRECTORY, with the directory on this machine: copy it to the node, which stores it."""
+    if len(arguments) != 2 or not Path(arguments[1]).is_dir():
+        sys.exit("job data put NAME DIRECTORY: the directory whose contents become the dataset")
+    made = ssh(f"mkdir -p $HOME/{JOBS}/incoming && mktemp -d $HOME/{JOBS}/incoming/XXXXXXXX", capture=True)
+    if made.returncode != 0:
+        sys.exit("job: could not make a folder on the node: " + made.stderr.strip())
+    incoming = made.stdout.strip()
+    try:
+        if subprocess.run(["rsync", "-a", str(Path(arguments[1]).resolve()) + "/", f"{node()}:{incoming}/"]).returncode != 0:
+            sys.exit("job: copying the directory to the node failed")
+        return ssh(COMMAND + " data put " + shlex.join([arguments[0], incoming])).returncode
+    finally:
+        ssh("rm -rf " + shlex.quote(incoming), capture=True)
+
+
 def fetch(arguments: list[str]) -> int:
     if not arguments:
         sys.exit("job fetch: which ID?")
@@ -166,6 +197,8 @@ def main() -> int:
         return submit(arguments[1:])
     if arguments[0] == "fetch":
         return fetch(arguments[1:])
+    if arguments[:2] == ["data", "put"]:
+        return data_put(arguments[2:])
     follows = arguments[0] == "watch" or (arguments[0] == "log" and ("-f" in arguments or "--follow" in arguments))
     return ssh(COMMAND + " " + shlex.join(arguments), tty=follows and sys.stdout.isatty()).returncode
 

@@ -7,7 +7,7 @@ jobs clone is made on the spot, so no network is needed either.
 
     python3 -m unittest discover -s tests -v
 """
-import hashlib, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import hashlib, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -53,6 +53,9 @@ class JobCase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        for run in (cls.jobs / "runs").glob("*"):       # a failed test must not leave a run in the queue for the next ones to wait behind
+            if (run / "state.json").exists() and json.loads((run / "state.json").read_text())["state"] in ("submitted", "started"):
+                subprocess.run([sys.executable, str(JOB), "cancel", "--force", run.name], env=cls.env, capture_output=True)
         shutil.rmtree(cls.root, ignore_errors=True)
 
     def job(self, *arguments: str) -> subprocess.CompletedProcess:
@@ -118,6 +121,12 @@ class Basics(JobCase):
         self.assertEqual(state["exit_code"], 0)
         self.assertIn("payload\n", self.log(run_id))
 
+    def test_two_submissions_in_one_second_get_two_ids(self):
+        first, second, array = self.submit("--name", "twin", "--", "true"), self.submit("--name", "twin", "--", "true"), self.submit("--name", "twin", "--array", "2", "--", "true")
+        self.assertEqual(len({first, second, array}), 3)
+        self.assertEqual([self.wait(run_id)["state"] for run_id in (first, second)], ["finished", "finished"])
+        self.assertEqual(self.job("wait", "--timeout", "5", array).returncode, 0)
+
     def test_status_hides_environment_values_and_ls_lists_the_run(self):
         run_id, _ = self.run_job("--name", "listed", "--env", "TOKEN=not-to-be-shown", "--", "true")
         status = self.job("status", run_id).stdout
@@ -127,8 +136,111 @@ class Basics(JobCase):
 
     def test_submit_refuses_bad_combinations(self):
         for arguments in (["--rev", "x", "--", "true"], ["--cache", "k", "--", "true"], ["--array", "0", "--", "true"],
+                          ["--cache-path", "p", "--cache", "k", "--", "true"], ["--cache", "k", "--cache-path", "p", "--cache", "k", "--cache-path", "q", "--", "true"],
+                          ["--data", "set:here", "--", "true"], ["--checkpoint", "5", "--", "true"], ["--data", "nopath", "--", "true"],
+                          ["--require-cpu", "(", "--", "true"], ["--owner", "a/b", "--", "true"],
                           ["--repo", self.repo["url"], "--patch", __file__, "--cache", "k", "--cache-path", "src", "--cache-save", "--", "true"], []):
             self.assertNotEqual(self.job("submit", "--backend", "local", *arguments).returncode, 0, arguments)
+
+    def test_setup_stops_at_its_first_failing_command(self):
+        run_id, state = self.run_job("--setup", "false; echo after-the-failure", "--", "echo must-not-run")
+        self.assertEqual(state["failed_stage"], "setup")
+        self.assertNotIn("\nafter-the-failure\n", self.log(run_id))
+        run_id, state = self.run_job("--setup", "false | cat", "--", "true")
+        self.assertEqual(state["failed_stage"], "setup")
+
+    def test_a_failure_on_the_left_of_and_is_not_seen_so_steps_go_in_setups_of_their_own(self):
+        run_id, state = self.run_job("--setup", "false && echo never; echo carried-on", "--", "true")
+        self.assertEqual(state["exit_code"], 0)                 # what bash -e does; the documented way is below
+        run_id, state = self.run_job("--setup", "echo first-step", "--setup", "false && echo never", "--setup", "echo third", "--", "echo must-not-run")
+        self.assertEqual((state["exit_code"], state["failed_stage"]), (1, "setup2"))
+        self.assertIn("first-step\n", self.log(run_id))
+        self.assertNotIn("third\n", self.log(run_id))
+
+    def test_a_script_runs_in_place_of_a_command_with_its_arguments(self):
+        script = self.root / "work.sh"
+        script.write_text('echo "script got $1 and $2 in $(basename $PWD)"\nexit 5\n')
+        run_id, state = self.run_job("--script", str(script), "--", "one", "two words")
+        self.assertEqual((state["exit_code"], state["failed_stage"]), (5, "command"))
+        self.assertIn("script got one and two words in work\n", self.log(run_id))
+        python = self.root / "work.py"
+        python.write_text("#!/usr/bin/env python3\nimport os\nprint('python script in job', os.environ['JOB_ID'])\n")
+        run_id, state = self.run_job("--script", str(python))
+        self.assertIn("python script in job " + run_id, self.log(run_id))
+
+    def test_a_notebook_kernels_variables_do_not_reach_the_command(self):
+        self.env["MPLBACKEND"] = "module://matplotlib_inline.backend_inline"
+        try:
+            run_id, state = self.run_job("--", "echo backend=[$MPLBACKEND]")
+            self.assertIn("backend=[]", self.log(run_id))
+            self.assertIn("MPLBACKEND", self.result(run_id)["environment_removed"])
+            run_id, state = self.run_job("--env", "MPLBACKEND=Agg", "--", "echo backend=[$MPLBACKEND]")
+            self.assertIn("backend=[Agg]", self.log(run_id))
+        finally:
+            del self.env["MPLBACKEND"]
+
+    def test_the_result_says_what_the_machine_is_and_how_full_it_got(self):
+        run_id, state = self.run_job("--", "timeout 3 sh -c 'while :; do :; done'; true")
+        result = self.result(run_id)
+        self.assertGreaterEqual(result["machine"]["physical_cores"], 1)
+        self.assertGreaterEqual(result["machine"]["threads_per_core"], 1)
+        self.assertGreater(result["stages"]["command"]["cpu_seconds"], 2)
+        self.assertGreater(result["stages"]["command"]["cores_used"], 0.5)
+        self.assertGreater(result["peak"]["memory_used_mb"], 0)
+        self.assertEqual(state["cpu_model"], result["machine"]["cpu_model"])
+
+    def test_a_job_can_refuse_a_machine_it_was_not_meant_for(self):
+        run_id, state = self.run_job("--require-cpu", "no-such-processor", "--setup", "echo must-not-run", "--", "true")
+        self.assertEqual((state["exit_code"], state["failed_stage"], state["wrong_machine"]), (75, "require", True))
+        self.assertNotIn("must-not-run\n", self.log(run_id))
+        self.assertEqual(self.run_job("--require-cpu", ".", "--", "true")[1]["exit_code"], 0)
+
+    def test_runs_have_owners_who_alone_cancel_them(self):
+        run_id = self.submit("--owner", "alice", "--", "sleep 300")
+        self.assertIn(run_id, self.job("ls", "--owner", "alice").stdout)
+        self.assertNotIn(run_id, self.job("ls", "--owner", "bob").stdout)
+        self.env["JOB_OWNER"] = "bob"
+        try:
+            self.assertNotIn(run_id, self.job("ls", "--mine").stdout)
+            refused = self.job("cancel", run_id)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("belongs to alice", refused.stderr)
+            mine = self.submit("--", "true")                    # the owner comes from the environment
+            self.assertEqual(self.events(mine)[0]["owner"], "bob")
+            self.assertEqual(self.job("cancel", "--force", run_id).returncode, 0)
+        finally:
+            del self.env["JOB_OWNER"]
+        self.assertEqual(self.wait(run_id)["state"], "cancelled")
+
+    def test_peek_shows_what_a_running_job_has_written(self):
+        run_id = self.submit("--", "mkdir $JOB_OUT/sub; seq 1 100 > $JOB_OUT/sub/progress.txt; sleep 300")
+        try:
+            for _ in range(30):
+                listing = self.job("peek", run_id)
+                if "sub/progress.txt" in listing.stdout:
+                    break
+                time.sleep(1)
+            self.assertIn("sub/progress.txt", listing.stdout, listing.stderr)
+            self.assertEqual(self.job("peek", run_id, "sub/progress.txt", "-n", "2").stdout, "99\n100\n")
+            self.assertNotEqual(self.job("peek", run_id, "no-such-file").returncode, 0)
+            self.assertNotEqual(self.job("peek", run_id, "../spec.json").returncode, 0)
+        finally:
+            self.job("cancel", run_id)
+        done, _ = self.run_job("--", "echo kept > $JOB_OUT/kept.txt")
+        self.assertIn("kept.txt", self.job("peek", done).stdout)
+        self.assertEqual(self.job("peek", done, "kept.txt").stdout, "kept\n")
+
+    def test_a_job_may_use_several_caches_and_save_some(self):
+        saved, read = self.jobs / "cache" / "tools.tar.gz", self.jobs / "cache" / "build.tar.gz"
+        options = ["--cache", "tools", "--cache-path", "tools", "--cache-save", "--cache", "build", "--cache-path", "build"]
+        run_id, state = self.run_job(*options, "--", "mkdir tools build; echo t > tools/t; echo b > build/b")
+        self.assertEqual(state["exit_code"], 0, self.log(run_id))
+        self.assertTrue(saved.exists())
+        self.assertFalse(read.exists())
+        run_id, state = self.run_job("--cache", "tools", "--cache-path", "tools", "--cache", "build", "--cache-path", "build", "--", "cat tools/t; ls build")
+        self.assertEqual(state["exit_code"], 2)                 # tools came back, build was never saved
+        self.assertIn("t\n", self.log(run_id))
+        self.assertEqual(self.result(run_id)["caches"]["tools"]["restore"]["exit_code"], 0)
 
 
 class Repositories(JobCase):
@@ -197,6 +309,84 @@ class Runner(JobCase):
         self.assertEqual(result["rev"], self.repo["side"])
         self.assertEqual((source / "tracked.txt").read_text(), "side\n")
         self.assertEqual((source / "untracked.txt").read_text(), "built\n")
+
+    def test_a_build_directory_kept_without_its_checkout_gets_the_checkout_around_it(self):
+        root = self.root / "bare" / "root"
+        (root / "work" / "src" / "target").mkdir(parents=True)
+        (root / "work" / "src" / "target" / "product").write_text("built\n")
+        for rev, expected in ((self.repo["first"][:10], "first"), (None, "second")):
+            result = self.runner(root, rev, "cat tracked.txt target/product")
+            self.assertEqual((result["exit_code"], result["rev"]), (0, self.repo[expected]), result)
+
+
+class Bucket(http.server.BaseHTTPRequestHandler):
+    """Stands for the job bucket: keeps what is PUT, gives it back on GET, and wants the token."""
+    objects: dict[str, bytes] = {}
+
+    def do_PUT(self):
+        self.objects[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
+        self.answer(200 if self.headers.get("Authorization") == "Bearer good-token" else 403)
+
+    def do_GET(self):
+        self.answer(200 if self.path in self.objects else 404, self.objects.get(self.path, b"no such object"))
+
+    def answer(self, status: int, body: bytes = b""):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *arguments):
+        pass
+
+
+class RunnerWithBucket(unittest.TestCase):
+    """The runner by itself against a stand-in for the bucket: datasets, caches by key, checkpoints."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="job-bucket-test-"))
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def runner(self, name: str, **spec) -> dict:
+        root = self.root / name / "root"
+        root.parent.mkdir()
+        Path(f"{root}.token").write_text("good-token\n")
+        Path(f"{root}.spec.json").write_text(json.dumps({"id": name, "bucket": "b", "bucket_url": f"http://127.0.0.1:{self.server.server_port}", **spec}))
+        done = subprocess.run([sys.executable, str(RUNNER)], env=dict(os.environ, JOB_ROOT=str(root)), capture_output=True, text=True)
+        return json.loads(Path(f"{root}.result.json").read_text()) | {"log": done.stdout + done.stderr}
+
+    def test_a_dataset_is_stored_by_one_job_and_read_by_others(self):
+        made = self.runner("maker", command="mkdir -p made/deep; echo numbers > made/deep/file", data_save=[{"name": "set", "path": "made"}])
+        self.assertTrue(made["data"]["set"]["stored"], made["log"])
+        used = self.runner("user", command="cat inputs/deep/file", data=[{"name": "set", "path": "inputs"}])
+        self.assertEqual(used["exit_code"], 0, used["log"])
+        self.assertIn("numbers\n", used["log"])
+        missing = self.runner("unlucky", command="echo must-not-run", data=[{"name": "absent", "path": "inputs"}])
+        self.assertEqual((missing["exit_code"], missing["failed_stage"]), (1, "data"))
+
+    def test_caches_are_fetched_and_stored_by_key(self):
+        caches = [{"key": "one", "paths": ["one"], "save": True}, {"key": "two", "paths": ["two"], "save": False}]
+        first = self.runner("saver", command="mkdir one two; echo 1 > one/f; echo 2 > two/f", caches=caches)
+        self.assertEqual(first["caches"]["one"]["save"]["http_status"], 200, first["log"])
+        self.assertEqual(sorted(name for name in Bucket.objects if "/cache/" in name), ["/b/cache/one.tar.gz"])
+        self.assertEqual(first["stages"].get("cache_save"), None)       # the old single-cache names appear for one cache only
+        # restored to the same absolute place, so the reader shares the saver's job root
+        again = subprocess.run([sys.executable, str(RUNNER)], env=dict(os.environ, JOB_ROOT=str(self.root / "saver" / "root")), capture_output=True, text=True)
+        self.assertIn("cache one restored", again.stdout)
+        self.assertIn("cache two: nothing saved yet", again.stdout)
+
+    def test_a_checkpoint_puts_the_output_so_far_in_the_bucket(self):
+        result = self.runner("long", command="echo partial > $JOB_OUT/so-far.txt; sleep 4", checkpoint_minutes=0.02)
+        archive = self.root / "checkpoint.tar.gz"
+        archive.write_bytes(Bucket.objects["/b/runs/long/out.tar.gz"])
+        self.assertIn("so-far.txt", sh("tar", "-tzf", str(archive)))
 
 
 class Arrays(JobCase):
@@ -306,6 +496,16 @@ class Client(unittest.TestCase):
         subprocess.run(["git", "-C", str(fresh), "apply"], input=patch, check=True)
         self.assertEqual((fresh / "tracked.txt").read_text(), "uncommitted\n")
         self.assertEqual((fresh / "untracked.txt").read_text(), "untracked\n")
+
+    def test_untracked_links_to_outside_the_tree_stay_behind(self):
+        work = self.root / "linked"
+        sh("git", "clone", "--quiet", str(self.root / "remote.git"), str(work))
+        (self.root / "elsewhere").mkdir()
+        (work / ".venv").symlink_to(self.root / "elsewhere")
+        (work / "inside").symlink_to("tracked.txt")
+        patch = self.client.worktree(work, None, None)[2].decode()
+        self.assertNotIn(".venv", patch)
+        self.assertIn("inside", patch)
 
     def test_a_git_at_address_becomes_the_public_one(self):
         work = self.root / "addressed"
