@@ -25,8 +25,8 @@ if label.startswith("job:"):
         last = json.loads((run / "state.json").read_text())
     except (OSError, ValueError):
         last = {}
-    if last.get("state") in ("finished", "failed", "cancelled"):
-        sys.exit(0)
+    if last.get("state") in ("finished", "failed", "cancelled") or not run.is_dir():
+        sys.exit(0)      # it reported, or it is a run of another jobs directory (JOBS_DIR), not ours to speak for
     event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": label[4:], "state": "failed", "name": last.get("name", label[4:]),
              "backend": last.get("backend", group), "log": str(run / "log"), "result": result,
              "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None,
