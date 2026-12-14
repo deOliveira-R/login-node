@@ -134,7 +134,7 @@ def main() -> None:
         result["records"][command] = (done.stdout + done.stderr).strip()
 
     present = [path for path in cache_paths if Path("/" + path).exists()]
-    if spec.get("cache", {}).get("save") and present and not timed_out and failed_stage in (None, "command"):
+    if (spec.get("cache") or {}).get("save") and present and not timed_out and failed_stage in (None, "command"):
         started = time.monotonic()
         done = subprocess.run(["tar", "-I", archive_tool(), "-cf", str(cache_file), "-C", "/", *present])
         if done.returncode == 0:
