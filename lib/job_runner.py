@@ -1,0 +1,159 @@
+"""job_runner: the part of a job that runs on the machine doing the work.
+
+`job` puts a spec beside the job root (ROOT.spec.json), runs this file there,
+and collects ROOT.result.json and ROOT.out.tar.gz afterwards. On Colab it is
+executed inside the session's kernel (`colab exec -f`), locally as a script.
+
+The stages are: restore the cache, clone the repository at the revision, run
+the setup command, run the command, save the cache. The first stage that fails
+ends the job with its exit code. Whatever the commands write under $JOB_OUT
+comes back to the node.
+
+The cache is one archive of the paths the job named, kept on the node between
+jobs. Paths are relative to the work directory (the checkout is `src`) or
+absolute, and are restored to the same absolute place. When the checkout itself
+is cached, the clone stage becomes a fetch and a checkout in the restored tree,
+which touches only the files that changed: build tools that compare
+modification times (cargo, make) then rebuild exactly those, as on a
+developer's machine. Caching a build directory without its checkout would pair
+old build products with freshly dated sources and rebuild everything.
+"""
+import json, os, platform, shutil, signal, subprocess, tarfile, threading, time
+from pathlib import Path
+
+CHUNK = 64 << 20         # the cache travels in pieces: one large transfer to or from a runtime times out
+TIMED_OUT = 124          # the exit code `timeout` uses, for a job stopped by its time cap
+
+
+def text(path: str) -> str:
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return ""
+
+
+def machine() -> dict:
+    cpuinfo, release = text("/proc/cpuinfo"), text("/etc/os-release")
+    model = next((line.split(":", 1)[1].strip() for line in cpuinfo.splitlines() if line.startswith("model name")), platform.processor())
+    name = next((line.split("=", 1)[1].strip('"') for line in release.splitlines() if line.startswith("PRETTY_NAME=")), platform.platform())
+    memory = next((int(line.split()[1]) // 1024 for line in text("/proc/meminfo").splitlines() if line.startswith("MemTotal")), None)
+    return {"cpu_model": model, "cores": os.cpu_count(), "memory_mb": memory, "os": name,
+            "kernel": platform.release(), "arch": platform.machine(), "python": platform.python_version()}
+
+
+def shell(command: str, cwd: Path, environment: dict, deadline: float | None) -> tuple[int, bool]:
+    """Run a shell command, passing its output through line by line.
+    Returns its exit code and whether the time cap stopped it."""
+    process = subprocess.Popen(["bash", "-c", command], cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                               start_new_session=True)       # its own process group, so the cap reaches every child
+    timed_out = threading.Event()
+
+    def stop() -> None:
+        timed_out.set()
+        for sign in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, sign)
+            except ProcessLookupError:
+                return
+            time.sleep(30)
+
+    timer = None
+    if deadline is not None:
+        timer = threading.Timer(max(deadline - time.monotonic(), 0), stop)
+        timer.daemon = True
+        timer.start()
+    for line in process.stdout:
+        print(line, end="", flush=True)
+    code = process.wait()
+    if timer:
+        timer.cancel()
+    return (TIMED_OUT if timed_out.is_set() else code), timed_out.is_set()
+
+
+def archive_tool() -> str:
+    return "pigz -1" if shutil.which("pigz") else "gzip -1"
+
+
+def main() -> None:
+    root = Path(os.environ.get("JOB_ROOT", "/content/job"))
+    spec = json.loads(Path(f"{root}.spec.json").read_text())
+    work, out = root / "work", root / "out"
+    for directory in (work, out):
+        directory.mkdir(parents=True, exist_ok=True)
+    for name in spec.get("uploads", []):
+        shutil.move(f"{root}.upload.{name}", work / name)
+
+    began = time.monotonic()
+    deadline = began + spec["time_cap_minutes"] * 60 if spec.get("time_cap_minutes") else None
+    environment = {**os.environ, **spec.get("env", {}), "JOB_ID": spec["id"], "JOB_ROOT": str(root), "JOB_OUT": str(out)}
+    result = {"id": spec["id"], "machine": machine(), "load_start": os.getloadavg(), "stages": {}, "records": {}}
+    cache_file = Path(f"{root}.cache.tar.gz")
+    cache_paths = [str((work / os.path.expanduser(path)).resolve()).lstrip("/") for path in (spec.get("cache") or {}).get("paths", [])]
+    parts = sorted(root.parent.glob(cache_file.name + ".part*"))
+    if parts:
+        with open(cache_file, "wb") as whole:
+            for part in parts:
+                with open(part, "rb") as piece:
+                    shutil.copyfileobj(piece, whole, 1 << 20)
+                part.unlink()
+    if cache_file.exists():
+        started = time.monotonic()
+        size = cache_file.stat().st_size
+        done = subprocess.run(["tar", "-I", archive_tool().split()[0], "-xf", str(cache_file), "-C", "/"])
+        cache_file.unlink()
+        result["stages"]["cache_restore"] = {"exit_code": done.returncode, "seconds": round(time.monotonic() - started, 1), "bytes": size}
+        print(f"[job] cache restored: {size / 1e6:.0f} MB in {time.monotonic() - started:.0f} s", flush=True)
+    stages = []
+    source = work
+    if spec.get("repo"):
+        source = work / "src"
+        clone = 'git clone --quiet --filter=blob:none --no-checkout "$JOB_REPO" src && git -C src checkout --quiet --detach $JOB_REV'
+        if (source / ".git").exists():       # a restored checkout: move it to the revision, touching only what changed
+            clone = 'git -C src remote set-url origin "$JOB_REPO" && git -C src fetch --quiet --prune origin && git -C src checkout --quiet --detach ${JOB_REV:-origin/HEAD}'
+        environment.update(JOB_REPO=spec["repo"], JOB_REV=spec.get("rev") or "")
+        stages.append(("clone", clone, work))
+    if spec.get("setup"):
+        stages.append(("setup", spec["setup"], source))
+    stages.append(("command", spec["command"], source))
+
+    code, timed_out, failed_stage = 0, False, None
+    for name, command, cwd in stages:
+        print(f"[job] {name}: {command if name != 'clone' else spec['repo'] + ' @ ' + (spec.get('rev') or 'HEAD')}", flush=True)
+        started = time.monotonic()
+        code, timed_out = shell(command, cwd, environment, deadline)
+        result["stages"][name] = {"exit_code": code, "seconds": round(time.monotonic() - started, 1)}
+        if name == "clone" and code == 0:
+            result["rev"] = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if code != 0:
+            failed_stage = name
+            break
+    for command in spec.get("record", []):      # tool versions and the like, kept with the result
+        done = subprocess.run(["bash", "-c", command], cwd=source if source.exists() else work, env=environment,
+                              capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+        result["records"][command] = (done.stdout + done.stderr).strip()
+
+    present = [path for path in cache_paths if Path("/" + path).exists()]
+    if spec.get("cache", {}).get("save") and present and not timed_out and failed_stage in (None, "command"):
+        started = time.monotonic()
+        done = subprocess.run(["tar", "-I", archive_tool(), "-cf", str(cache_file), "-C", "/", *present])
+        if done.returncode == 0:
+            result["stages"]["cache_save"] = {"exit_code": 0, "seconds": round(time.monotonic() - started, 1), "bytes": cache_file.stat().st_size}
+            result["cache_parts"] = 0
+            with open(cache_file, "rb") as whole:
+                while piece := whole.read(CHUNK):
+                    Path(f"{cache_file}.part{result['cache_parts']:04d}").write_bytes(piece)
+                    result["cache_parts"] += 1
+            print(f"[job] cache saved: {cache_file.stat().st_size / 1e6:.0f} MB in {time.monotonic() - started:.0f} s", flush=True)
+        else:
+            cache_file.unlink(missing_ok=True)
+    result.update(exit_code=code, timed_out=timed_out, failed_stage=failed_stage,
+                  seconds=round(time.monotonic() - began, 1), load_end=os.getloadavg())
+    with tarfile.open(f"{root}.out.tar.gz", "w:gz", compresslevel=1) as archive:
+        archive.add(out, arcname=".")
+    Path(f"{root}.result.json").write_text(json.dumps(result, indent=1) + "\n")
+    print(f"[job] exit {code}" + (f" (time cap of {spec['time_cap_minutes']} min reached)" if timed_out else "")
+          + (f" in stage {failed_stage}" if failed_stage else ""), flush=True)
+
+
+main()

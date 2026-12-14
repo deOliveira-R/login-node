@@ -10,18 +10,36 @@ computation runs elsewhere (Colab runtimes, GCE workers).
 - `modules/` holds optional parts added on top (Tailscale, Rex server, job
   dispatcher, per-project setup). Nothing project-specific goes in `bootstrap.sh`.
 
-- `bin/job` submits a script from the node and records what happens to it:
-  `job submit [--backend colab|local] [--high-mem] SCRIPT`, `job ls`,
-  `job log ID`, `job watch`. Each run is a systemd user unit with its own
-  folder under `~/jobs/runs/`; every state change is one JSON line in
-  `~/jobs/events.jsonl`, the single place a person or an agent watches.
-  `modules/job.sh` installs it.
+- `bin/job` runs a command on a compute runtime and records what happens to it:
+
+  ```
+  job submit --repo URL --rev REV [--setup CMD] [--env K=V] [--high-mem]
+             [--time-cap MINUTES] [--cache KEY --cache-path PATH] -- COMMAND
+  job ls | status ID | log [-f] ID | cancel ID | watch | sweep
+  ```
+
+  A job clones the repository at the revision, runs the setup command and
+  then the command in the checkout. Files written under `$JOB_OUT` come back
+  to `~/jobs/runs/ID/out/`; `result.json` beside it holds the exit code, the
+  time of each stage, the machine (CPU model, cores, load average at start
+  and end) and the output of every `--record` command. `--cache` keeps the
+  named paths between jobs as one archive in `~/jobs/cache/`. Every state
+  change is one JSON line in `~/jobs/events.jsonl`, the single place a person
+  or an agent watches. `job --help` has the details; `lib/job_runner.py` is
+  the part that runs on the runtime. `modules/job.sh` installs it.
+
+  On Colab a run owns one session from creation to release. The release is
+  in a `finally`, `job cancel` goes through the same path, a refused
+  allocation is asked for again after a minute's cooldown (30 times at
+  most), and after every run a sweep stops any session of
+  ours whose run has ended.
 - `modules/pueue.sh` installs [pueue](https://github.com/Nukesor/pueue), the
-  node's command queue: `pueue add -g colab -l NAME -- colab run --timeout 0 SCRIPT`
-  queues a Colab job, the `colab` group caps how many run at once
-  (`pueue parallel N -g colab`), and `pueue status`, `pueue log ID`,
-  `pueue follow ID`, `pueue restart ID` do the rest. `bin/pueue-event` is its
-  completion callback and writes the same `~/jobs/events.jsonl` lines.
+  node's command queue, which `job` submits through: the `colab` group caps
+  how many runtimes are open at once (`pueue parallel N -g colab`). Use
+  `job cancel`, not `pueue kill`, to stop a run: `pueue kill` is SIGKILL and
+  leaves the session to the sweep. `bin/pueue-event` is pueue's completion
+  callback: it writes the `~/jobs/events.jsonl` line for tasks queued by
+  hand, and for a run that died without reporting.
 - `bin/ts-runner-key` prints one fresh Tailscale auth key for a runner
   (single-use, ephemeral, tagged `tag:runner`, minutes of validity), minted
   with an OAuth client whose secret stays on the node in

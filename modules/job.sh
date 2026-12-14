@@ -4,7 +4,7 @@
 # `git pull` updates it.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-mkdir -p "$HOME/.local/bin" "$HOME/jobs/runs"
+mkdir -p "$HOME/.local/bin" "$HOME/jobs/runs" "$HOME/jobs/cache"
 for tool in job ts-runner-key; do ln -sf "$repo/bin/$tool" "$HOME/.local/bin/$tool"; done
-sudo loginctl enable-linger "$USER"   # runs are systemd user units; they must outlive the login
+command -v pueue >/dev/null || { echo "job queues its runs through pueue: run modules/pueue.sh first" >&2; exit 1; }
 "$HOME/.local/bin/job" ls >/dev/null && echo "job installed: $(readlink "$HOME/.local/bin/job")"

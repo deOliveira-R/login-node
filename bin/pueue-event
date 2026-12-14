@@ -16,9 +16,29 @@ try:
     label = status["tasks"][task_id].get("label") or ""
 except Exception:   # the event must be written even if the lookup fails
     label = ""
+jobs = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs"))
+if label.startswith("job:"):
+    # A run queued by `job` writes its own events. Speak for it only if it died without a final one
+    # (killed outright, or the node went down), then let `job` stop the session it left behind.
+    run = jobs / "runs" / label[4:]
+    try:
+        last = json.loads((run / "state.json").read_text())
+    except (OSError, ValueError):
+        last = {}
+    if last.get("state") in ("finished", "failed", "cancelled"):
+        sys.exit(0)
+    event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": label[4:], "state": "failed", "name": last.get("name", label[4:]),
+             "backend": last.get("backend", group), "log": str(run / "log"), "result": result,
+             "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None,
+             "infrastructure": True, "note": "the run ended without reporting"}
+    with open(jobs / "events.jsonl", "a") as stream:
+        stream.write(json.dumps(event) + "\n")
+    if run.is_dir():
+        (run / "state.json").write_text(json.dumps(event) + "\n")
+    subprocess.run(["job", "sweep"], timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sys.exit(0)
 event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": f"pueue-{task_id}", "name": label or f"task-{task_id}",
          "backend": group, "state": "finished" if result == "Success" else "failed", "result": result,
          "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None, "log": f"pueue log {task_id}"}
-events = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs")) / "events.jsonl"
-with open(events, "a") as stream:
+with open(jobs / "events.jsonl", "a") as stream:
     stream.write(json.dumps(event) + "\n")
