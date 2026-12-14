@@ -47,7 +47,7 @@ class JobCase(unittest.TestCase):
     def setUpClass(cls):
         cls.root = Path(tempfile.mkdtemp(prefix="job-test-"))
         cls.jobs = cls.root / "jobs"
-        cls.env = dict(os.environ, JOBS_DIR=str(cls.jobs), JOB_STORAGE="/nonexistent",
+        cls.env = dict(os.environ, JOBS_DIR=str(cls.jobs), JOB_STORAGE="/nonexistent", JOB_REPORT_MAIL="/nonexistent",
                        PATH=f"{Path.home()}/.local/bin:{os.environ['PATH']}", XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
         cls.repo = make_repository(cls.root)
 
@@ -120,6 +120,16 @@ class Basics(JobCase):
         run_id, state = self.run_job("--upload", str(source), "--", "cat payload.txt")
         self.assertEqual(state["exit_code"], 0)
         self.assertIn("payload\n", self.log(run_id))
+
+    def test_the_report_counts_a_days_runs_by_owner(self):
+        self.run_job("--owner", "carol", "--", "true")
+        self.run_job("--owner", "carol", "--", "exit 2")
+        report = self.job("report", "--day", time.strftime("%Y-%m-%d", time.gmtime()), "--save")
+        row = next(line.split() for line in report.stdout.splitlines() if line.startswith("carol"))
+        self.assertEqual(row[1:4], ["2", "1", "1"], report.stdout)
+        self.assertTrue((self.jobs / "reports").glob("*.txt"))
+        self.assertIn("No run ended", self.job("report", "--day", "2001-01-01").stdout)
+        self.assertNotEqual(self.job("report", "--mail").returncode, 0)         # no mail settings on a test's node
 
     def test_two_submissions_in_one_second_get_two_ids(self):
         first, second, array = self.submit("--name", "twin", "--", "true"), self.submit("--name", "twin", "--", "true"), self.submit("--name", "twin", "--array", "2", "--", "true")
@@ -436,6 +446,9 @@ class CancelAndRetry(JobCase):
         self.assertEqual(self.job("cancel", queued).returncode, 0)
         self.assertEqual(self.job("cancel", running).returncode, 0)
         self.assertEqual((self.wait(running)["state"], self.wait(queued)["state"]), ("cancelled", "cancelled"))
+        time.sleep(3)                                                       # the queue's callback has had its say by now
+        self.job("_died", running, "Killed", "143")
+        self.assertEqual([event["state"] for event in self.events(running)], ["submitted", "started", "cancelled"])
         self.assertNotEqual(self.job("cancel", running).returncode, 0)      # already ended
 
     def test_a_lost_runner_is_infrastructure_and_is_not_retried_unasked(self):

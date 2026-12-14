@@ -25,6 +25,9 @@
                            its exit code (1 for a failed or cancelled array)
     job watch              one line per event, as it happens (never exits)
     job usage              Colab's compute-unit balance, and what runs have used
+    job report [--day YYYY-MM-DD] [--save] [--mail]
+                           a day's runs per owner (yesterday's by default): how
+                           they ended, what they used, what was lost or refused
     job machines [--all]   what --machine can be on each backend, the quota left,
                            and what runs have found those machines to be
     job cache ls           the caches: size, when written, by which run, at which revision
@@ -134,6 +137,12 @@ peak of memory in use and of load. The last event repeats the main ones.
 A run belongs to an owner: `--owner WHO`, or $JOB_OWNER in the environment of
 whoever submits. `job ls --mine` lists one's own; `job cancel` refuses another
 owner's run without --force. The queue itself is first come, first served.
+
+`job report --save --mail` is what the node's daily timer runs (modules/job.sh):
+it keeps the report in ~/jobs/reports/ and mails it if
+~/.config/login-node/report-mail.env names where to and through which account
+(REPORT_TO, SMTP_USER, SMTP_PASSWORD; SMTP_HOST and SMTP_PORT default to
+Gmail's). Days are UTC, as the node's clock is.
 
 The job bucket is named in ~/.config/login-node/job-storage.env (JOB_BUCKET,
 JOB_BUCKET_ACCOUNT; see gce/job-storage.sh). For each run the node mints a
@@ -386,7 +395,8 @@ class Colab:
         raise AllocationRefused(f"Colab refused to allocate a runtime {ALLOCATE_ATTEMPTS} times")
 
     def put(self, local: Path, suffix: str) -> None:
-        if self.colab("upload", "--session", self.session, str(local), f"{self.root}{suffix}", timeout=900, attempts=3) != 0:
+        # A session just made sometimes refuses its first uploads for some seconds ("File or directory not found").
+        if self.colab("upload", "--session", self.session, str(local), f"{self.root}{suffix}", timeout=900, attempts=6) != 0:
             raise RuntimeError(f"upload of {local.name} failed")
 
     def execute(self, limit: float | None) -> int:
@@ -869,6 +879,7 @@ def run(options) -> None:
     """The queued task's body: own the runtime from creation to release, record the command's own exit code."""
     directory = RUNS / options.id
     meta = json.loads((directory / "meta.json").read_text())
+    (directory / "pid").write_text(f"{os.getpid()}\n")
 
     def cancel(signum, frame):
         raise Cancelled()
@@ -1082,6 +1093,16 @@ def cancel(options) -> None:
 def died(options) -> None:
     """Called by pueue's callback for a run that ended without its last event: speak for it."""
     run = RUNS / options.id
+    # A cancelled run is still releasing its runtime when the queue calls this (the signal ends the shell around
+    # the run at once): let it write its own last event, and speak for it only if it is gone without one.
+    for _ in range(240):        # the callback gives this command five minutes
+        try:
+            os.kill(int((run / "pid").read_text()), 0)
+        except (OSError, ValueError):
+            break
+        if state_of(options.id).get("state") in TERMINAL:
+            break
+        time.sleep(1)
     if run.is_dir() and state_of(options.id).get("state") not in TERMINAL:
         meta = json.loads((run / "meta.json").read_text())
         emit(meta, "failed", exit_code=int(options.exit_code) if options.exit_code.lstrip("-").isdigit() else None,
@@ -1320,6 +1341,92 @@ def usage(options) -> None:
         print(f"{day}  {units:8.3f} compute units used by runs")
 
 
+def report_text(day: str) -> str:
+    """One day of runs, for a person: who ran what, what it cost, what went wrong for reasons not the job's own."""
+    last: dict[str, dict] = {}
+    if EVENTS.exists():
+        for line in EVENTS.read_text().splitlines():
+            event = json.loads(line)
+            if event.get("state") in TERMINAL and "backend" in event and not event.get("array") and event["time"][:10] == day:
+                last[event["id"]] = event           # a run's last word: a cancelled run may have said "failed" first
+    owners: dict[str, dict] = {}
+    waits, waited, hours, lines = 0, [], {}, []
+    for run_id, event in last.items():
+        row = owners.setdefault(event.get("owner") or "(no owner)", {"runs": 0, "finished": 0, "failed": 0, "cancelled": 0, "lost": 0, "units": 0.0, "hours": 0.0, "machine_hours": 0.0})
+        row["runs"] += 1
+        row[event["state"]] += 1
+        row["lost"] += bool(event.get("infrastructure"))
+        row["units"] += event.get("compute_units", 0)
+        row["hours"] += event.get("seconds", 0) / 3600
+        if event["backend"] == "gce":
+            row["machine_hours"] += event.get("machine_hours", 0)
+            kind = f"{event.get('machine')}{'' if event.get('spot', True) else ' on demand'}"
+            hours[kind] = hours.get(kind, 0) + event.get("machine_hours", 0)
+        try:        # refused allocations are at the head of a run's log
+            with open(RUNS / run_id / "log", "rb") as stream:
+                refused = stream.read(256 * 1024).count(b"; asking again in ")
+        except OSError:
+            refused = 0
+        if refused:
+            waits += refused
+            waited.append(f"{run_id} ({refused})")
+        if event.get("infrastructure"):
+            lines.append(f"  {run_id}: {event.get('note', '')}" + (f"; retried as {event['retried_as']}" if event.get("retried_as") else ""))
+    text = [f"Jobs that ended on {day}", ""]
+    if not last:
+        return "\n".join(text + ["No run ended that day."]) + "\n"
+    text.append(f"{'owner':16} {'runs':>5} {'ok':>5} {'failed':>7} {'cancelled':>10} {'lost':>5} {'run hours':>10} {'Colab units':>12} {'GCE hours':>10}")
+    for owner, row in sorted(owners.items()):
+        text.append(f"{owner:16} {row['runs']:>5} {row['finished']:>5} {row['failed']:>7} {row['cancelled']:>10} {row['lost']:>5} {row['hours']:>10.1f} "
+                    f"{row['units']:>12.2f} {row['machine_hours']:>10.1f}")
+    total = {key: sum(row[key] for row in owners.values()) for key in ("runs", "finished", "failed", "cancelled", "lost", "hours", "units", "machine_hours")}
+    text.append(f"{'all':16} {total['runs']:>5} {total['finished']:>5} {total['failed']:>7} {total['cancelled']:>10} {total['lost']:>5} {total['hours']:>10.1f} "
+                f"{total['units']:>12.2f} {total['machine_hours']:>10.1f}")
+    text += ["", "\"failed\" counts every run that did not end with exit code 0; \"lost\" are those among them that failed for a reason",
+             "not the job's own (a runtime or a transfer lost, an allocation refused)."]
+    try:
+        balance = json.loads((JOBS / "balance.json").read_text())
+        text += ["", f"Colab balance: {balance['balance']:g} compute units (as of {balance['time'][:16]})" + (" -- " + low_balance(balance["balance"]) if low_balance(balance["balance"]) else "")]
+    except (OSError, ValueError, KeyError):
+        pass
+    if hours:
+        text += ["", "Compute Engine machine hours: " + ", ".join(f"{kind} {amount:.2f}" for kind, amount in sorted(hours.items()))
+                 + " (dollars are in the project's billing report, label purpose=job)"]
+    text += ["", f"Allocations refused and asked again: {waits}" + (" -- " + ", ".join(waited[:12]) if waited else "")]
+    if lines:
+        text += ["", "Runs lost for a reason not their own:"] + lines[:30]
+    return "\n".join(text) + "\n"
+
+
+def report(options) -> None:
+    """Print a day's report (yesterday's by default); --save keeps it in ~/jobs/reports/, --mail sends it."""
+    day = options.day or time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    text = report_text(day)
+    sys.stdout.write(text)
+    if options.save:
+        (JOBS / "reports").mkdir(exist_ok=True)
+        (JOBS / "reports" / (day + ".txt")).write_text(text)
+    if options.mail:
+        # Where to send it, and through which mail account, is the node's own business:
+        # REPORT_TO, SMTP_HOST, SMTP_USER and SMTP_PASSWORD in a file only the login user reads.
+        path = Path(os.environ.get("JOB_REPORT_MAIL", Path.home() / ".config" / "login-node" / "report-mail.env"))
+        try:
+            mail = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line and not line.startswith("#"))
+            import smtplib
+            from email.message import EmailMessage
+            message = EmailMessage()
+            message["Subject"], message["From"], message["To"] = f"Jobs on {day}", mail["SMTP_USER"], mail["REPORT_TO"]
+            message.set_content(text)
+            with smtplib.SMTP(mail.get("SMTP_HOST", "smtp.gmail.com"), int(mail.get("SMTP_PORT", 587)), timeout=60) as server:
+                server.starttls()
+                server.login(mail["SMTP_USER"], mail["SMTP_PASSWORD"])
+                server.send_message(message)
+        except OSError as error:
+            sys.exit(f"job report: not mailed ({error}); the mail settings go in {path}")
+        except KeyError as error:
+            sys.exit(f"job report: not mailed: {path} lacks {error}")
+
+
 def watch(options) -> None:
     EVENTS.touch()
     os.execvp("tail", ["tail", "-n", "0", "-F", str(EVENTS)])
@@ -1358,6 +1465,8 @@ def main() -> None:
     l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("-f", "--follow", action="store_true"); l.add_argument("id")
     commands.add_parser("watch").set_defaults(action=watch)
     commands.add_parser("usage").set_defaults(action=usage)
+    p = commands.add_parser("report"); p.set_defaults(action=report); p.add_argument("--day", metavar="YYYY-MM-DD")
+    p.add_argument("--save", action="store_true"); p.add_argument("--mail", action="store_true")
     p = commands.add_parser("machines"); p.set_defaults(action=machines); p.add_argument("--all", action="store_true")
     t = commands.add_parser("wait"); t.set_defaults(action=wait); t.add_argument("id"); t.add_argument("--timeout", type=float, metavar="MINUTES")
     c = commands.add_parser("cache"); c.set_defaults(action=cache)
