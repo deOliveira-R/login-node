@@ -16,6 +16,12 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   folder under `~/jobs/runs/`; every state change is one JSON line in
   `~/jobs/events.jsonl`, the single place a person or an agent watches.
   `modules/job.sh` installs it.
+- `modules/pueue.sh` installs [pueue](https://github.com/Nukesor/pueue), the
+  node's command queue: `pueue add -g colab -l NAME -- colab run --timeout 0 SCRIPT`
+  queues a Colab job, the `colab` group caps how many run at once
+  (`pueue parallel N -g colab`), and `pueue status`, `pueue log ID`,
+  `pueue follow ID`, `pueue restart ID` do the rest. `bin/pueue-event` is its
+  completion callback and writes the same `~/jobs/events.jsonl` lines.
 - `bin/ts-runner-key` prints one fresh Tailscale auth key for a runner
   (single-use, ephemeral, tagged `tag:runner`, minutes of validity), minted
   with an OAuth client whose secret stays on the node in

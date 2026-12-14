@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""pueue-event: pueue's completion callback; appends one JSON line per finished task
+to ~/jobs/events.jsonl, the file `job watch` and agent sessions follow.
+
+Configured in ~/.config/pueue/pueue.yml as
+    daemon:
+      callback: "pueue-event {{ id }} {{ group }} {{ result }} {{ exit_code }}"
+(pueue's template has no usable label field, so the label is read from `pueue status`.)
+"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+task_id, group, result, exit_code = sys.argv[1:5]
+try:
+    status = json.loads(subprocess.run(["pueue", "status", "--json"], capture_output=True, text=True, timeout=10).stdout)
+    label = status["tasks"][task_id].get("label") or ""
+except Exception:   # the event must be written even if the lookup fails
+    label = ""
+event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": f"pueue-{task_id}", "name": label or f"task-{task_id}",
+         "backend": group, "state": "finished" if result == "Success" else "failed", "result": result,
+         "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None, "log": f"pueue log {task_id}"}
+events = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs")) / "events.jsonl"
+with open(events, "a") as stream:
+    stream.write(json.dumps(event) + "\n")
