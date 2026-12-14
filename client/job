@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""job, on a workstation: the login node's `job` command without typing ssh.
+
+    job submit [the node's options] [--worktree DIR] -- COMMAND
+    job fetch ID [DEST]    bring a run's log, result.json and out/ here
+                           (DEST/ID/, default ./job-results/ID/; an array: every member)
+    job ...                anything else goes to the node as it is:
+                           ls, status, log, wait, cancel, watch, usage, cache
+
+The node is named in ~/.config/login-node/client.env as JOB_NODE=user@host (or
+in $JOB_NODE). Install by linking this file into a directory on the PATH.
+
+Files named by --patch and --upload are local: they are copied to the node
+first. --worktree DIR runs a working tree as it is now, committed or not:
+
+  - the revision is the newest commit of the tree's history that is on the
+    remote (HEAD itself when it is pushed), so nothing has to be pushed;
+  - everything after that commit, local commits and uncommitted and untracked
+    files alike, travels as a patch (--patch on the node);
+  - the repository is the tree's `origin`, unless --repo is given.
+
+The tree and its index are left untouched: the diff is made with a temporary
+index. Files git ignores are not part of it.
+"""
+import os, shlex, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+REMOTE = 'export PATH=$HOME/.local/bin:$PATH XDG_RUNTIME_DIR=/run/user/$(id -u); '
+# For testing a copy of the tool that is not the installed one: the command to run on the node, and its jobs directory.
+COMMAND = os.environ.get("JOB_REMOTE_COMMAND", "job")
+JOBS = os.environ.get("JOB_REMOTE_JOBS", "jobs")
+
+
+def node() -> str:
+    if os.environ.get("JOB_NODE"):
+        return os.environ["JOB_NODE"]
+    config = Path.home() / ".config" / "login-node" / "client.env"
+    try:
+        return dict(line.split("=", 1) for line in config.read_text().split() if "=" in line)["JOB_NODE"]
+    except (OSError, KeyError):
+        sys.exit(f"job: name the login node in {config} as JOB_NODE=user@host, or in $JOB_NODE")
+
+
+def ssh(command: str, capture: bool = False, tty: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(["ssh", *(["-t"] if tty else []), node(), REMOTE + command], capture_output=capture, text=True)
+
+
+def git(tree: Path, *arguments: str, environment: dict | None = None, binary: bool = False):
+    done = subprocess.run(["git", "-C", str(tree), *arguments], capture_output=True, env=environment)
+    if done.returncode != 0:
+        sys.exit(f"job: git {' '.join(arguments[:3])} failed in {tree}: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout if binary else done.stdout.decode().strip()
+
+
+def worktree(tree: Path, repo: str | None, rev: str | None) -> tuple[str, str, bytes]:
+    """The repository, the pushed revision and the patch that together are this working tree."""
+    git(tree, "rev-parse", "--show-toplevel")
+    if repo is None:
+        repo = git(tree, "remote", "get-url", "origin")
+        if repo.startswith("git@"):                 # the runtime clones without a key: use the public address
+            host, path = repo[4:].split(":", 1)
+            repo = f"https://{host}/{path}"
+        repo = repo.removesuffix(".git")
+    if rev is None:
+        unpushed = git(tree, "rev-list", "HEAD", "--not", "--remotes").split()
+        rev = git(tree, "rev-parse", unpushed[-1] + "^") if unpushed else git(tree, "rev-parse", "HEAD")
+    else:
+        rev = git(tree, "rev-parse", rev + "^{commit}")
+    if not git(tree, "branch", "--remotes", "--contains", rev):
+        sys.exit(f"job: {rev[:12]} is on no remote branch, so a runtime cannot fetch it: push a base commit, or give --rev")
+    with tempfile.TemporaryDirectory() as scratch:      # a private index: the tree's own index is not touched
+        index = Path(scratch) / "index"
+        shutil.copy2(git(tree, "rev-parse", "--path-format=absolute", "--git-path", "index"), index)
+        environment = dict(os.environ, GIT_INDEX_FILE=str(index))
+        git(tree, "add", "--all", environment=environment)
+        patch = git(tree, "diff", "--cached", "--binary", rev, environment=environment, binary=True)
+    return repo, rev, patch
+
+
+def submit(arguments: list[str]) -> int:
+    split = arguments.index("--") if "--" in arguments else len(arguments)
+    options, command = arguments[:split], arguments[split:]
+    values = {"--repo": None, "--rev": None, "--worktree": None}
+    local: list[tuple[int, Path]] = []                  # option positions whose value is a file on this machine
+    kept: list[str] = []
+    position = 0
+    while position < len(options):
+        word = options[position]
+        name, _, attached = word.partition("=")
+        if name in values or name in ("--patch", "--upload"):
+            value = attached if attached else options[position + 1] if position + 1 < len(options) else sys.exit(f"job: {name} needs a value")
+            position += 1 if attached else 2
+            if name == "--worktree":
+                values[name] = value
+                continue
+            if name in values:
+                values[name] = value
+            kept += [name, value]
+            if name in ("--patch", "--upload"):
+                local.append((len(kept) - 1, Path(value)))
+            continue
+        kept.append(word)
+        position += 1
+
+    with tempfile.TemporaryDirectory() as scratch:
+        if values["--worktree"]:
+            if any(kept[index - 1] == "--patch" for index, _ in local):
+                sys.exit("job: --worktree makes the patch itself; do not give --patch as well")
+            repo, rev, patch = worktree(Path(values["--worktree"]).resolve(), values["--repo"], values["--rev"])
+            for name, value in (("--repo", repo), ("--rev", rev)):
+                if name in kept:
+                    kept[kept.index(name) + 1] = value
+                else:
+                    kept += [name, value]
+            if patch:
+                file = Path(scratch) / "worktree.patch"
+                file.write_bytes(patch)
+                kept += ["--patch", str(file)]
+                local.append((len(kept) - 1, file))
+            print(f"job: {repo} at {rev[:12]}" + (f" with a patch of {len(patch)} bytes" if patch else ", no local changes"), file=sys.stderr)
+        for _, file in local:
+            if not file.is_file():
+                sys.exit(f"job: no such file: {file}")
+        if not local:
+            return ssh(COMMAND + " submit " + shlex.join(kept + command)).returncode
+        made = ssh(f"mkdir -p $HOME/{JOBS}/incoming && mktemp -d $HOME/{JOBS}/incoming/XXXXXXXX", capture=True)
+        if made.returncode != 0:
+            sys.exit("job: could not make a folder on the node: " + made.stderr.strip())
+        incoming = made.stdout.strip()
+        try:
+            if subprocess.run(["scp", "-q", *(str(file) for _, file in local), f"{node()}:{incoming}/"]).returncode != 0:
+                sys.exit("job: copying files to the node failed")
+            for index, file in local:
+                kept[index] = f"{incoming}/{file.name}"
+            return ssh(COMMAND + " submit " + shlex.join(kept + command)).returncode
+        finally:                                        # the run keeps its own copy of what it was given
+            ssh("rm -rf " + shlex.quote(incoming), capture=True)
+
+
+def fetch(arguments: list[str]) -> int:
+    if not arguments:
+        sys.exit("job fetch: which ID?")
+    run_id, destination = arguments[0], Path(arguments[1] if len(arguments) > 1 else "job-results")
+    listed = ssh(f"d=$HOME/{JOBS}; if [ -f $d/arrays/{shlex.quote(run_id)}.json ]; then "
+                 f"python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))[\"members\"])' $d/arrays/{shlex.quote(run_id)}.json; "
+                 f"elif [ -d $d/runs/{shlex.quote(run_id)} ]; then echo {shlex.quote(run_id)}; fi", capture=True)
+    members = listed.stdout.split()
+    if not members:
+        sys.exit(f"job fetch: the node has no run or array {run_id}")
+    destination.mkdir(parents=True, exist_ok=True)
+    code = 0
+    for member in members:
+        code |= subprocess.run(["rsync", "-a", "--exclude", "upload.*", "--exclude", "patch", "--exclude", "meta.json",
+                                "--exclude", "pueue-task", "--exclude", "token", "--exclude", "/root", "--exclude", "/root.*", f"{node()}:{JOBS}/runs/{member}/",
+                                str(destination / member) + "/"]).returncode
+        print(destination / member)
+    return code
+
+
+def main() -> int:
+    arguments = sys.argv[1:]
+    if not arguments or arguments[0] in ("-h", "--help"):
+        print(__doc__)
+        return ssh(COMMAND + " --help").returncode if arguments else 0
+    if arguments[0] == "submit":
+        return submit(arguments[1:])
+    if arguments[0] == "fetch":
+        return fetch(arguments[1:])
+    follows = arguments[0] == "watch" or (arguments[0] == "log" and ("-f" in arguments or "--follow" in arguments))
+    return ssh(COMMAND + " " + shlex.join(arguments), tty=follows and sys.stdout.isatty()).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

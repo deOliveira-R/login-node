@@ -1,0 +1,318 @@
+"""Tests of `job` on the local backend, of the runner and of the workstation client.
+
+Run on the login node (they queue through its pueue, group "default"), from a
+copy of the repository: tests/on-node.sh does that for a working copy before it
+is deployed. Nothing here asks Colab for a runtime, and the repository the
+jobs clone is made on the spot, so no network is needed either.
+
+    python3 -m unittest discover -s tests -v
+"""
+import hashlib, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+JOB, RUNNER, CLIENT = REPO / "bin" / "job", REPO / "lib" / "job_runner.py", REPO / "client" / "job"
+
+
+def sh(*command: str, cwd=None, env=None, check=True) -> str:
+    done = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+    if check and done.returncode != 0:
+        raise AssertionError(f"{command}: {done.stderr}")
+    return done.stdout.strip()
+
+
+def make_repository(root: Path) -> dict:
+    """A remote with two commits on main and one more on a branch, and a clone of it."""
+    remote, work = root / "remote.git", root / "work"
+    sh("git", "init", "--quiet", "--bare", "--initial-branch=main", str(remote))
+    sh("git", "-C", str(remote), "config", "uploadpack.allowFilter", "true")
+    sh("git", "-C", str(remote), "config", "uploadpack.allowAnySHA1InWant", "true")
+    sh("git", "clone", "--quiet", str(remote), str(work))
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    commits = {}
+    for name, branch in (("first", "main"), ("second", "main"), ("side", "side")):
+        if branch != "main":
+            sh("git", "-C", str(work), "checkout", "--quiet", "-b", branch)
+        (work / "tracked.txt").write_text(name + "\n")
+        sh("git", "-C", str(work), "add", "-A")
+        sh("git", "-C", str(work), *identity, "commit", "--quiet", "-m", name)
+        sh("git", "-C", str(work), "push", "--quiet", "origin", branch)
+        commits[name] = sh("git", "-C", str(work), "rev-parse", "HEAD")
+    sh("git", "-C", str(work), "checkout", "--quiet", "main")
+    return {"url": "file://" + str(remote), "work": work, **commits}
+
+
+class JobCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="job-test-"))
+        cls.jobs = cls.root / "jobs"
+        cls.env = dict(os.environ, JOBS_DIR=str(cls.jobs), JOB_STORAGE="/nonexistent",
+                       PATH=f"{Path.home()}/.local/bin:{os.environ['PATH']}", XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
+        cls.repo = make_repository(cls.root)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def job(self, *arguments: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(JOB), *arguments], env=self.env, capture_output=True, text=True)
+
+    def submit(self, *arguments: str) -> str:
+        done = self.job("submit", "--backend", "local", *arguments)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def wait(self, run_id: str) -> dict:
+        done = self.job("wait", "--timeout", "5", run_id)
+        return json.loads(done.stdout.splitlines()[-1]) | {"wait_code": done.returncode}
+
+    def run_job(self, *arguments: str) -> tuple[str, dict]:
+        run_id = self.submit(*arguments)
+        return run_id, self.wait(run_id)
+
+    def folder(self, run_id: str) -> Path:
+        return self.jobs / "runs" / run_id
+
+    def log(self, run_id: str) -> str:
+        return (self.folder(run_id) / "log").read_text()
+
+    def result(self, run_id: str) -> dict:
+        return json.loads((self.folder(run_id) / "result.json").read_text())
+
+    def events(self, run_id: str) -> list[dict]:
+        return [event for event in map(json.loads, (self.jobs / "events.jsonl").read_text().splitlines()) if event["id"] == run_id]
+
+
+class Basics(JobCase):
+    def test_plain_job_returns_output_metadata_and_records(self):
+        run_id, state = self.run_job("--name", "plain", "--env", "GREETING=hello", "--record", "echo recorded", "--",
+                                     "echo $GREETING task=[$JOB_TASK] bucket=[$JOB_BUCKET]; echo data > $JOB_OUT/file.txt")
+        self.assertEqual((state["state"], state["exit_code"], state["wait_code"]), ("finished", 0, 0))
+        self.assertIn("hello task=[] bucket=[]", self.log(run_id))
+        self.assertEqual((self.folder(run_id) / "out" / "file.txt").read_text(), "data\n")
+        result = self.result(run_id)
+        self.assertEqual(result["records"], {"echo recorded": "recorded"})
+        self.assertTrue({"cpu_model", "cores", "os", "arch"} <= set(result["machine"]))
+        self.assertEqual([event["state"] for event in self.events(run_id)], ["submitted", "started", "finished"])
+
+    def test_the_commands_exit_code_is_the_verdict(self):
+        run_id, state = self.run_job("--", "exit 7")
+        self.assertEqual((state["state"], state["exit_code"], state["failed_stage"], state["wait_code"]), ("failed", 7, "command", 7))
+        self.assertNotIn("infrastructure", state)
+
+    def test_a_failed_setup_stops_the_job(self):
+        run_id, state = self.run_job("--setup", "exit 3", "--", "echo must-not-run")
+        self.assertEqual((state["exit_code"], state["failed_stage"]), (3, "setup"))
+        self.assertNotIn("must-not-run\n", self.log(run_id).split("[job] setup")[1])
+
+    def test_the_time_cap_stops_the_command(self):
+        run_id, state = self.run_job("--time-cap", "0.05", "--", "sleep 300")
+        self.assertEqual((state["exit_code"], state["timed_out"]), (124, True))
+        self.assertLess(state["seconds"], 60)
+
+    def test_an_uploaded_file_is_beside_the_work(self):
+        source = self.root / "payload.txt"
+        source.write_text("payload\n")
+        run_id, state = self.run_job("--upload", str(source), "--", "cat payload.txt")
+        self.assertEqual(state["exit_code"], 0)
+        self.assertIn("payload\n", self.log(run_id))
+
+    def test_status_hides_environment_values_and_ls_lists_the_run(self):
+        run_id, _ = self.run_job("--name", "listed", "--env", "TOKEN=not-to-be-shown", "--", "true")
+        status = self.job("status", run_id).stdout
+        self.assertNotIn("not-to-be-shown", status)
+        self.assertEqual(json.loads(status)["spec"]["env"], ["TOKEN"])
+        self.assertIn(run_id, self.job("ls").stdout)
+
+    def test_submit_refuses_bad_combinations(self):
+        for arguments in (["--rev", "x", "--", "true"], ["--cache", "k", "--", "true"], ["--array", "0", "--", "true"],
+                          ["--repo", self.repo["url"], "--patch", __file__, "--cache", "k", "--cache-path", "src", "--cache-save", "--", "true"], []):
+            self.assertNotEqual(self.job("submit", "--backend", "local", *arguments).returncode, 0, arguments)
+
+
+class Repositories(JobCase):
+    def checked_out(self, *arguments: str) -> tuple[dict, str]:
+        run_id, state = self.run_job("--repo", self.repo["url"], *arguments, "--", "cat tracked.txt")
+        return state, self.result(run_id).get("rev", "")
+
+    def test_a_revision_is_a_branch_a_hash_or_the_default(self):
+        self.assertEqual(self.checked_out()[1], self.repo["second"])
+        self.assertEqual(self.checked_out("--rev", "side")[1], self.repo["side"])
+        self.assertEqual(self.checked_out("--rev", self.repo["first"][:10])[1], self.repo["first"])
+        self.assertEqual(self.checked_out("--rev", self.repo["side"])[1], self.repo["side"])
+
+    def test_an_unknown_revision_fails_in_the_clone(self):
+        state, _ = self.checked_out("--rev", "0" * 40)
+        self.assertEqual(state["failed_stage"], "clone")
+
+    def test_a_patch_is_applied_and_its_hash_recorded(self):
+        work = self.repo["work"]
+        (work / "tracked.txt").write_text("patched\n")
+        (work / "new.txt").write_text("new\n")
+        index_env = dict(os.environ, GIT_INDEX_FILE=str(self.root / "index"))
+        sh("git", "-C", str(work), "add", "-A", env=index_env)
+        patch = self.root / "tree.patch"
+        patch.write_text(sh("git", "-C", str(work), "diff", "--cached", "--binary", "HEAD", env=index_env) + "\n")
+        sh("git", "-C", str(work), "checkout", "--quiet", "--", "tracked.txt")
+        (work / "new.txt").unlink()
+        run_id, state = self.run_job("--repo", self.repo["url"], "--rev", self.repo["second"], "--patch", str(patch), "--", "cat tracked.txt new.txt")
+        self.assertEqual(state["exit_code"], 0, self.log(run_id))
+        self.assertIn("patched\nnew\n", self.log(run_id))
+        self.assertEqual(self.result(run_id)["patch_sha256"], hashlib.sha256(patch.read_bytes()).hexdigest())
+
+    def test_a_patch_that_does_not_apply_stops_the_job(self):
+        patch = self.root / "bad.patch"
+        patch.write_text("not a patch\n")
+        run_id, state = self.run_job("--repo", self.repo["url"], "--patch", str(patch), "--", "echo must-not-run")
+        self.assertEqual(state["failed_stage"], "patch")
+
+    def test_a_cache_is_written_only_when_asked(self):
+        archive = self.jobs / "cache" / "kept.tar.gz"
+        common = ["--repo", self.repo["url"], "--cache", "kept", "--cache-path", "src"]
+        self.run_job(*common, "--", "true")
+        self.assertFalse(archive.exists())
+        self.run_job(*common, "--cache-save", "--", "true")
+        self.assertTrue(archive.exists())
+        written = archive.stat().st_mtime_ns
+        run_id, state = self.run_job(*common, "--", "true")
+        self.assertEqual(archive.stat().st_mtime_ns, written)
+        self.assertEqual(self.result(run_id)["stages"]["cache_restore"]["exit_code"], 0)
+
+
+class Runner(JobCase):
+    """The runner by itself, twice on one job root: the second run finds the first one's checkout, as after a cache restore."""
+
+    def runner(self, root: Path, rev: str, command: str) -> dict:
+        Path(f"{root}.spec.json").write_text(json.dumps({"id": "t", "repo": self.repo["url"], "rev": rev, "command": command}))
+        subprocess.run([sys.executable, str(RUNNER)], env=dict(os.environ, JOB_ROOT=str(root)), capture_output=True)
+        return json.loads(Path(f"{root}.result.json").read_text())
+
+    def test_a_kept_checkout_moves_to_the_revision_and_drops_changes_to_tracked_files(self):
+        root = self.root / "kept" / "root"
+        root.parent.mkdir()
+        self.runner(root, self.repo["first"], "echo changed > tracked.txt; echo built > untracked.txt")
+        result = self.runner(root, "side", "true")
+        source = root / "work" / "src"
+        self.assertEqual(result["rev"], self.repo["side"])
+        self.assertEqual((source / "tracked.txt").read_text(), "side\n")
+        self.assertEqual((source / "untracked.txt").read_text(), "built\n")
+
+
+class Arrays(JobCase):
+    def verdict(self, array_id: str) -> dict:
+        self.job("wait", "--timeout", "5", array_id)
+        return json.loads((self.jobs / "arrays" / f"{array_id}.state.json").read_text())
+
+    def test_one_event_gives_the_verdict_and_names_the_failed_members(self):
+        array_id = self.submit("--array", "3", "--", "echo task $JOB_TASK of $JOB_TASKS; [ $JOB_TASK != 2 ]")
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], verdict["tasks"], verdict["failed"]), ("failed", 3, [array_id + "-t2"]))
+        self.assertEqual(len(self.events(array_id)), 1)
+        self.assertIn("task 3 of 3", self.log(array_id + "-t3"))
+        self.assertEqual(self.job("wait", array_id).returncode, 1)
+        self.assertEqual(set(json.loads(self.job("status", array_id).stdout)["members"]), {f"{array_id}-t{n}" for n in (1, 2, 3)})
+
+    def test_an_array_whose_members_all_pass_is_finished(self):
+        array_id = self.submit("--array", "2", "--", "true")
+        self.assertEqual(self.verdict(array_id)["state"], "finished")
+        self.assertEqual(self.job("wait", array_id).returncode, 0)
+
+    def test_cancelling_an_array_cancels_every_member(self):
+        array_id = self.submit("--array", "3", "--", "sleep 300")
+        time.sleep(3)
+        self.assertEqual(self.job("cancel", array_id).returncode, 0)
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], len(verdict["cancelled"])), ("cancelled", 3))
+
+    def test_a_member_that_died_without_reporting_still_settles_the_array(self):
+        array_id = self.submit("--array", "2", "--", "sleep 6")
+        time.sleep(3)
+        sh("pueue", "kill", (self.folder(array_id + "-t1") / "pueue-task").read_text().strip(), env=self.env)   # SIGKILL: no last event
+        time.sleep(2)
+        self.job("_died", array_id + "-t1", "Killed", "137")
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], verdict["failed"]), ("failed", [array_id + "-t1"]))
+        self.assertTrue(self.events(array_id + "-t1")[-1]["infrastructure"])
+
+
+class CancelAndRetry(JobCase):
+    LOSE_THE_RUNNER = "kill -9 $PPID"       # the command's parent is the runner: no result comes back, as when a runtime is lost
+
+    def test_cancel_a_running_and_a_queued_run(self):
+        running = self.submit("--", "sleep 300")
+        queued = self.submit("--", "sleep 300")
+        time.sleep(3)
+        self.assertEqual(self.job("cancel", queued).returncode, 0)
+        self.assertEqual(self.job("cancel", running).returncode, 0)
+        self.assertEqual((self.wait(running)["state"], self.wait(queued)["state"]), ("cancelled", "cancelled"))
+        self.assertNotEqual(self.job("cancel", running).returncode, 0)      # already ended
+
+    def test_a_lost_runner_is_infrastructure_and_is_not_retried_unasked(self):
+        run_id, state = self.run_job("--", self.LOSE_THE_RUNNER)
+        self.assertTrue(state["infrastructure"])
+        self.assertNotIn("retried_as", state)
+
+    def test_retry_resubmits_once_and_wait_follows_it(self):
+        mark = self.root / "mark"
+        run_id = self.submit("--retry", "--", f"[ -e {mark} ] || {{ touch {mark}; {self.LOSE_THE_RUNNER}; }}")
+        state = self.wait(run_id)
+        self.assertEqual((state["id"], state["state"]), (run_id + "-r1", "finished"))
+        self.assertEqual(self.events(run_id)[-1]["retried_as"], run_id + "-r1")
+
+    def test_retry_never_happens_twice(self):
+        run_id = self.submit("--retry", "--", self.LOSE_THE_RUNNER)
+        state = self.wait(run_id)
+        self.assertEqual(state["id"], run_id + "-r1")
+        self.assertNotIn("retried_as", state)
+        self.assertFalse(self.folder(run_id + "-r1-r1").exists())
+
+    def test_a_retried_member_keeps_its_place_in_the_array(self):
+        mark = self.root / "mark-array"
+        array_id = self.submit("--array", "2", "--retry", "--", f"[ $JOB_TASK = 2 ] || [ -e {mark} ] || {{ touch {mark}; {self.LOSE_THE_RUNNER}; }}")
+        self.job("wait", "--timeout", "5", array_id)
+        verdict = json.loads((self.jobs / "arrays" / f"{array_id}.state.json").read_text())
+        self.assertEqual((verdict["state"], verdict["tasks"]), ("finished", 2))
+
+
+class Client(unittest.TestCase):
+    """The workstation command's --worktree: which revision and which patch stand for a working tree. No node is contacted."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("job_client", str(CLIENT))
+        cls.client = importlib.util.module_from_spec(importlib.util.spec_from_loader("job_client", loader))
+        loader.exec_module(cls.client)
+        cls.root = Path(tempfile.mkdtemp(prefix="job-client-test-"))
+        cls.repo = make_repository(cls.root)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def test_a_tree_is_its_newest_pushed_commit_plus_a_patch_of_everything_after(self):
+        work = self.repo["work"]
+        (work / "tracked.txt").write_text("local commit\n")
+        sh("git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-am", "local only")
+        (work / "tracked.txt").write_text("uncommitted\n")
+        (work / "untracked.txt").write_text("untracked\n")
+        before = sh("git", "-C", str(work), "status", "--porcelain")
+        repo, rev, patch = self.client.worktree(work, None, None)
+        self.assertEqual(sh("git", "-C", str(work), "status", "--porcelain"), before)      # the tree's index is as it was
+        self.assertEqual(rev, self.repo["second"])
+        fresh = self.root / "fresh"
+        sh("git", "clone", "--quiet", repo, str(fresh))
+        sh("git", "-C", str(fresh), "checkout", "--quiet", "--detach", rev)
+        subprocess.run(["git", "-C", str(fresh), "apply"], input=patch, check=True)
+        self.assertEqual((fresh / "tracked.txt").read_text(), "uncommitted\n")
+        self.assertEqual((fresh / "untracked.txt").read_text(), "untracked\n")
+
+    def test_a_git_at_address_becomes_the_public_one(self):
+        work = self.root / "addressed"
+        sh("git", "clone", "--quiet", str(self.root / "remote.git"), str(work))
+        sh("git", "-C", str(work), "remote", "set-url", "origin", "git@example.invalid:owner/name.git")
+        self.assertEqual(self.client.worktree(work, None, "HEAD")[0], "https://example.invalid/owner/name")
+
+
+if __name__ == "__main__":
+    unittest.main()

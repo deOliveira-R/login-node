@@ -12,7 +12,11 @@
     job log [-f] ID        print a run's log (-f: follow it while it runs)
     job cancel ID          stop a queued or running run (or every member of an
                            array) and release its runtime
+    job wait ID [--timeout MINUTES]
+                           block until the run (or array) has ended; exit with
+                           its exit code (1 for a failed or cancelled array)
     job watch              one line per event, as it happens (never exits)
+    job usage              Colab's compute-unit balance, and what runs have used
     job cache ls           the caches: size, when written, by which run, at which revision
     job cache rm KEY       delete a cache
     job sweep [--unknown]  stop Colab sessions whose run has ended (--unknown: also
@@ -86,6 +90,7 @@ ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then 
 STORAGE = Path(os.environ.get("JOB_STORAGE", Path.home() / ".config" / "login-node" / "job-storage.env"))
 TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
 GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
+BALANCE_WARNING = float(os.environ.get("JOB_BALANCE_WARNING", 100))      # compute units; below it, say so
 TERMINAL = ("finished", "failed", "cancelled")
 
 
@@ -279,6 +284,21 @@ def colab_sessions() -> list[str]:
     return [line[1:line.index("]")] for line in listing.splitlines() if line.startswith("[") and "] " in line and "|" in line]
 
 
+def colab_balance() -> float | None:
+    """The account's compute units, as `colab usage` reports them (`Current balance: 999.38 compute units`)."""
+    try:
+        listing = subprocess.run(["colab", "usage"], capture_output=True, text=True, timeout=60).stdout
+        return float(next(line.split(":")[1].split()[0] for line in listing.splitlines() if line.startswith("Current balance")))
+    except Exception:
+        return None
+
+
+def low_balance(balance: float | None) -> str | None:
+    if balance is not None and balance < BALANCE_WARNING:
+        return f"Colab balance is {balance:g} compute units, under the warning level of {BALANCE_WARNING:g}"
+    return None
+
+
 def sweep(options=None) -> None:
     """Stop sessions named like ours whose run has ended. A session nobody owns only burns compute units.
     A session whose run this JOBS_DIR does not know is left alone unless --unknown is given: it may
@@ -356,6 +376,13 @@ def submit(options) -> None:
         for member in members:
             enqueue(member)
     print(run_id)
+    if options.backend == "colab":
+        try:        # the balance the last run saw; asking Colab here would slow every submit
+            warning = low_balance(json.loads((JOBS / "balance.json").read_text())["balance"])
+            if warning:
+                print("warning: " + warning, file=sys.stderr)
+        except (OSError, ValueError, KeyError):
+            pass
 
 
 def resubmit(meta: dict) -> str:
@@ -468,6 +495,13 @@ def run(options) -> None:
                     more["retried_as"] = resubmit(meta)
                 except Exception as error:
                     more["note"] = more.get("note", "") + f"; resubmission failed: {error}"
+            if meta["backend"] == "colab":
+                balance = colab_balance()       # every final event says what is left, so a watcher sees it fall
+                if balance is not None:
+                    more["balance"] = balance
+                    (JOBS / "balance.json").write_text(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "balance": balance}) + "\n")
+                if low_balance(balance):
+                    more["warning"] = low_balance(balance)
             emit(meta, state, exit_code=code, seconds=seconds, **more)
             if meta["backend"] == "colab":
                 try:
@@ -589,6 +623,45 @@ def log(options) -> None:
     sys.stdout.write(path.read_text(errors="replace"))
 
 
+def wait(options) -> None:
+    """Block until the run or array has ended. Reads the state files; asks nothing of Colab."""
+    deadline = time.monotonic() + options.timeout * 60 if options.timeout else None
+    is_array = array_of(options.id) is not None
+    if not is_array and not (RUNS / options.id).is_dir():
+        sys.exit(f"job wait: no run or array {options.id}")
+    while True:
+        if is_array:
+            path = ARRAYS / (options.id + ".state.json")
+            state = json.loads(path.read_text()) if path.exists() else {}
+        else:
+            state = state_of(options.id)
+            if state.get("retried_as"):         # the job goes on under another id: follow it
+                options.id = state["retried_as"]
+                continue
+        if state.get("state") in TERMINAL:
+            print(json.dumps(state))
+            code = state.get("exit_code")
+            sys.exit(code if isinstance(code, int) and 0 <= code <= 255 and not is_array else 0 if state["state"] == "finished" else 1)
+        if deadline and time.monotonic() > deadline:
+            sys.exit(f"job wait: {options.id} has not ended after {options.timeout:g} minutes")
+        time.sleep(3)
+
+
+def usage(options) -> None:
+    balance = colab_balance()
+    print(f"balance: {balance if balance is not None else 'unknown'} compute units")
+    if low_balance(balance):
+        print("warning: " + low_balance(balance))
+    days: dict[str, float] = {}
+    if EVENTS.exists():
+        for line in EVENTS.read_text().splitlines():
+            event = json.loads(line)
+            if event.get("compute_units") and not event.get("array"):
+                days[event["time"][:10]] = days.get(event["time"][:10], 0) + event["compute_units"]
+    for day, units in sorted(days.items())[-14:]:
+        print(f"{day}  {units:8.3f} compute units used by runs")
+
+
 def watch(options) -> None:
     EVENTS.touch()
     os.execvp("tail", ["tail", "-n", "0", "-F", str(EVENTS)])
@@ -617,6 +690,8 @@ def main() -> None:
         p = commands.add_parser(name); p.set_defaults(action=action); p.add_argument("id")
     l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("-f", "--follow", action="store_true"); l.add_argument("id")
     commands.add_parser("watch").set_defaults(action=watch)
+    commands.add_parser("usage").set_defaults(action=usage)
+    t = commands.add_parser("wait"); t.set_defaults(action=wait); t.add_argument("id"); t.add_argument("--timeout", type=float, metavar="MINUTES")
     c = commands.add_parser("cache"); c.set_defaults(action=cache)
     c.add_argument("verb", choices=("ls", "rm")); c.add_argument("key", nargs="?")
     w = commands.add_parser("sweep"); w.set_defaults(action=sweep); w.add_argument("--unknown", action="store_true")

@@ -42,6 +42,22 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   allocation is asked for again after a minute's cooldown (30 times at
   most), and after every run a sweep stops any session of
   ours whose run has ended.
+  `job wait ID` blocks until a run or an array has ended and exits with its
+  exit code. Each final event of a Colab run carries the account's
+  compute-unit balance, with a warning under 100 units (`JOB_BALANCE_WARNING`);
+  `job usage` shows the balance and what runs used per day.
+- `client/job` is the same command for a workstation: link it into a
+  directory on the PATH and name the node in
+  `~/.config/login-node/client.env` (`JOB_NODE=user@host`). It runs `job` on
+  the node over ssh, copies `--patch` and `--upload` files there first, and
+  adds two things: `job fetch ID [DEST]` brings a run's log, result and
+  output back, and `job submit --worktree DIR` runs a working tree as it is,
+  local commits and uncommitted files included, by sending the newest pushed
+  commit as the revision and everything after it as a patch.
+- `tests/` is the suite: `job` on the local backend (no Colab runtime is
+  asked for), the runner, and the client's worktree logic.
+  `tests/on-node.sh user@host` runs it on the node from a working copy,
+  before that copy is deployed.
 - `modules/pueue.sh` installs [pueue](https://github.com/Nukesor/pueue), the
   node's command queue, which `job` submits through: the `colab` group caps
   how many runtimes are open at once (`pueue parallel N -g colab`). Use
