@@ -31,7 +31,7 @@ Each setup command runs under `bash -e -o pipefail`, so it stops at a failing
 command. Bash does not count a failure on the left of `&&` or `||`: a step
 that must succeed belongs in a setup command of its own, or on its own line.
 """
-import hashlib, json, os, platform, re, resource, shutil, signal, subprocess, tarfile, threading, time
+import hashlib, json, os, platform, queue, re, resource, shutil, signal, subprocess, tarfile, threading, time
 from pathlib import Path
 
 CHUNK = 64 << 20         # a cache kept on the node travels in pieces: one large transfer to or from a runtime times out
@@ -101,8 +101,12 @@ class Sampler(threading.Thread):
             self.highest_load = max(self.highest_load, os.getloadavg()[0])
 
 
-def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: float | None, strict: bool = False) -> tuple[int, bool]:
-    """Run a shell command (or a program with its arguments), passing its output through line by line.
+def show(line: str) -> None:
+    print(line, end="", flush=True)
+
+
+def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: float | None, strict: bool = False, say=show) -> tuple[int, bool]:
+    """Run a shell command (or a program with its arguments), passing its output on line by line.
     Returns its exit code and whether the time cap stopped it."""
     words = command if isinstance(command, list) else ["bash", *(["-e", "-o", "pipefail"] if strict else []), "-c", command]
     process = subprocess.Popen(words, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
@@ -125,11 +129,48 @@ def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: floa
         timer.daemon = True
         timer.start()
     for line in process.stdout:
-        print(line, end="", flush=True)
+        say(line)
     code = process.wait()
     if timer:
         timer.cancel()
     return (TIMED_OUT if timed_out.is_set() else code), timed_out.is_set()
+
+
+def shell_pack(spec: dict, command: list[str] | str, cwd: Path, environment: dict, deadline: float | None, out: Path, result: dict) -> tuple[int, bool]:
+    """A packed array: run the command once for each task of this run, all at the same time on this one machine.
+    Each task has its own $JOB_TASK, its own output folder ($JOB_OUT is out/tN) and its own log in it; its lines
+    also go to the run's log with [tN] before them. Returns the first failing task's exit code, or 0."""
+    pack, lines, ended = spec["pack"], queue.Queue(), {}
+
+    def one(task: int) -> None:
+        folder = out / f"t{task}"
+        folder.mkdir(exist_ok=True)
+        started = time.monotonic()
+        with open(folder / "log", "w") as log:
+            def say(line: str) -> None:
+                log.write(line)
+                log.flush()
+                lines.put(f"[t{task}] {line}")
+            try:
+                code, timed_out = shell(command, cwd, dict(environment, JOB_TASK=str(task), JOB_TASKS=str(pack["of"]), JOB_ARRAY=pack["array"],
+                                                             JOB_OUT=str(folder)), deadline, say=say)
+            except Exception as error:
+                code, timed_out = 1, False
+                say(f"[job] task {task} could not be run: {error}\n")
+        ended[task] = {"exit_code": code, "timed_out": timed_out, "seconds": round(time.monotonic() - started, 1)}
+        Path(out / "tasks.json").write_text(json.dumps(dict(sorted(ended.items())), indent=1) + "\n")      # as tasks end, for `job peek`
+        lines.put(f"[job] task {task}: exit {code} after {ended[task]['seconds']} s\n")
+
+    workers = [threading.Thread(target=one, args=(task,)) for task in pack["tasks"]]
+    for worker in workers:
+        worker.start()
+    while any(worker.is_alive() for worker in workers) or not lines.empty():
+        try:
+            show(lines.get(timeout=1))
+        except queue.Empty:
+            pass
+    result["tasks"] = {str(task): ended[task] for task in sorted(ended)}
+    return next((ended[task]["exit_code"] for task in sorted(ended) if ended[task]["exit_code"] != 0), 0), any(task["timed_out"] for task in ended.values())
 
 
 def archive_tool() -> str:
@@ -284,7 +325,7 @@ def main() -> None:
     deadline = began + spec["time_cap_minutes"] * 60 if spec.get("time_cap_minutes") else None
     inherited = {key: value for key, value in os.environ.items() if not KERNEL_VARIABLES.fullmatch(key)}
     environment = {**inherited, **spec.get("env", {}), "JOB_ID": spec["id"], "JOB_ROOT": str(root), "JOB_OUT": str(out)}
-    if spec.get("array"):
+    if spec.get("array") and not spec.get("pack"):
         environment.update(JOB_TASK=str(spec["array"]["task"]), JOB_TASKS=str(spec["array"]["tasks"]), JOB_ARRAY=spec["array"]["id"])
     if spec.get("bucket"):      # the job's own commands may use the bucket too (gcloud reads the token file)
         environment.update(JOB_BUCKET=spec["bucket"], JOB_BUCKET_TOKEN_FILE=f"{root}.token",
@@ -359,6 +400,8 @@ def main() -> None:
         started, before = time.monotonic(), resource.getrusage(resource.RUSAGE_CHILDREN)
         if callable(what):
             code = int(what())
+        elif name == "command" and spec.get("pack"):
+            code, timed_out = shell_pack(spec, what, cwd, environment, deadline, out, result)
         else:           # setup stops at its first failing command: a tool that silently did not install costs a wrong run later
             code, timed_out = shell(what, cwd, environment, deadline, strict=name.startswith("setup"))
         after = resource.getrusage(resource.RUSAGE_CHILDREN)

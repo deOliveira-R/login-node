@@ -16,7 +16,7 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   job submit --repo URL --rev REV [--setup CMD]... [--env K=V] [--high-mem]
              [--cache KEY --cache-path PATH [--cache-save]]... [--data NAME:PATH]
              [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
-             [--patch FILE] [--array N] [--retry] [--owner WHO]
+             [--patch FILE] [--array N [--pack K]] [--retry] [--owner WHO]
              [--backend colab|gce] [--machine NAME] [--on-demand]
              (-- COMMAND | --script FILE [-- ARGUMENTS])
   job ls | status ID | log [-f] ID | peek ID [PATH] | wait ID | cancel ID
@@ -42,7 +42,9 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     not committed.
   - `--array N` queues N runs told apart by `$JOB_TASK` and writes one more
     event, under the array's id, when the last one ends: the single verdict,
-    with the members that failed.
+    with the members that failed. With `--pack K`, K tasks at a time share
+    one runtime, each with its own exit code, log and output folder: for
+    many small single-core tasks.
   - `--retry` queues a job once more if the runtime or a transfer was lost,
     never when the command itself failed. `--checkpoint MINUTES` copies the
     output to the bucket while the job runs, so that a lost runtime leaves

@@ -6,7 +6,7 @@
                [--cache KEY --cache-path PATH... [--cache-save]]...
                [--data NAME:PATH]... [--data-save NAME:PATH]...
                [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
-               [--array N] [--retry]
+               [--array N [--pack K]] [--retry]
                [--backend colab|gce|local] [--machine NAME] [--on-demand] [--disk GB]
                (-- COMMAND... | --script FILE [-- ARGUMENTS...])
     job ls [--mine | --owner WHO]
@@ -90,6 +90,16 @@ its own run folder. When the last one ends, one more event is written under
 the array's ID: finished if all finished, else failed or cancelled, with the
 lists of failed and cancelled members. `job status ID` and `job cancel ID`
 take the array's ID. The queue's cap still decides how many run at once.
+
+`--array N --pack K` is for many small tasks: K of them at a time share one
+runtime, so N tasks take N/K runtimes (the runs ID-p1, ID-p2, ...). Clone, setup
+and caches happen once per runtime; then the command runs K times at once, each
+with its own $JOB_TASK, its own output folder ($JOB_OUT is out/tN/ of the run)
+and its own log there; the run's log has every line with [tN] before it. Each
+task has its own exit code: the array's verdict and `job status ID` name tasks
+(ID-tN), not runs, and say which run carried each. The time cap is the run's.
+A runtime's CPUs may be threads of half as many cores (result.json says):
+K tasks on K threads each run slower than alone.
 
 `--retry` queues the job once more (as ID-r1) if it fails for a reason that is
 not its own: the runtime or a transfer was lost. A failing command, a time cap
@@ -261,6 +271,29 @@ def array_replace(array_id: str, old: str, new: str) -> None:
         array_write(array)
 
 
+def array_tasks(array: dict) -> dict[str, dict]:
+    """Each task of an array with its state and exit code, by its name ID-tN. A task is a run of its own, or,
+    in a packed array, one of the tasks its run carried out together: then the run's result says how each ended,
+    and a run that ended without a result gives its state to all of its tasks."""
+    if not array.get("pack"):
+        return {member: dict(state_of(member), run=member) for member in array["members"]}
+    tasks = {}
+    for member in array["members"]:
+        state = state_of(member)
+        try:
+            carried = json.loads((RUNS / member / "meta.json").read_text())["pack"]["tasks"]
+            ended = json.loads((RUNS / member / "result.json").read_text()).get("tasks", {}) if state.get("state") in TERMINAL else {}
+        except (OSError, ValueError, KeyError):
+            carried, ended = [], {}
+        for task in carried:
+            own = ended.get(str(task))
+            if own and state.get("state") != "cancelled":
+                tasks[f"{array['id']}-t{task}"] = {"state": "finished" if own["exit_code"] == 0 else "failed", "run": member, **own}
+            else:
+                tasks[f"{array['id']}-t{task}"] = {key: state[key] for key in ("state", "exit_code", "failed_stage", "note", "infrastructure") if key in state} | {"run": member}
+    return tasks
+
+
 def array_settle(array_id: str) -> None:
     """Once every member has ended, write the array's one event. Called after each member's
     last event; members may end together, so the marker file decides who writes it."""
@@ -274,13 +307,16 @@ def array_settle(array_id: str) -> None:
         os.close(os.open(ARRAYS / (array_id + ".done"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except FileExistsError:
         return
-    failed = [member for member, state in states.items() if state["state"] == "failed"]
-    cancelled = [member for member, state in states.items() if state["state"] == "cancelled"]
+    tasks = array_tasks(array)
+    failed = [task for task, state in tasks.items() if state["state"] == "failed"]
+    cancelled = [task for task, state in tasks.items() if state["state"] == "cancelled"]
     event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": array_id,
              "state": "failed" if failed else "cancelled" if cancelled else "finished",
-             "name": array["name"], "backend": array["backend"], "owner": array.get("owner"), "array": True, "tasks": len(states),
+             "name": array["name"], "backend": array["backend"], "owner": array.get("owner"), "array": True, "tasks": len(tasks),
              "failed": failed, "cancelled": cancelled,
              "compute_units": round(sum(state.get("compute_units", 0) for state in states.values()), 4)}
+    if array.get("pack"):
+        event["runs"] = len(states)
     with open(EVENTS, "a") as stream:
         stream.write(json.dumps(event) + "\n")
     (ARRAYS / (array_id + ".state.json")).write_text(json.dumps(event) + "\n")
@@ -791,8 +827,11 @@ def submit(options) -> None:
         sys.exit("job submit: the same --cache KEY twice")
     if options.patch and (any(cache["save"] for cache in caches) or options.data_save):
         sys.exit("job submit: a patched tree must not be saved as a cache or a dataset; drop --cache-save and --data-save")
-    if options.array is not None and not 1 <= options.array <= 64:
-        sys.exit("job submit: --array takes a number of tasks from 1 to 64")
+    if options.pack is not None and (options.array is None or options.pack < 1):
+        sys.exit("job submit: --pack K goes with --array N: K tasks at a time on each runtime")
+    packs = [list(range(first, min(first + (options.pack or 1), (options.array or 1) + 1))) for first in range(1, (options.array or 1) + 1, options.pack or 1)]
+    if options.array is not None and not (1 <= options.array <= 1024 and len(packs) <= 64):
+        sys.exit("job submit: --array takes a number of tasks from 1 to 1024, on 64 runtimes at most (see --pack)")
     bucket = storage().get("JOB_BUCKET")
     data, data_save = named_paths(options.data, "--data"), named_paths(options.data_save, "--data-save")
     if (data or data_save or options.checkpoint) and not bucket:
@@ -839,6 +878,8 @@ def submit(options) -> None:
     for attempt in range(1, 100):       # two submissions of one name in one second: the folder decides who has the id
         run_id = stem if attempt == 1 else f"{stem}-{attempt}"
         members = [dict(meta, id=run_id)] if options.array is None else [
+            dict(meta, id=f"{run_id}-p{number}", array={"id": run_id, "tasks": options.array}, pack={"array": run_id, "tasks": tasks, "of": options.array})
+            for number, tasks in enumerate(packs, 1)] if options.pack else [
             dict(meta, id=f"{run_id}-t{task}", array={"id": run_id, "task": task, "tasks": options.array}) for task in range(1, options.array + 1)]
         if (RUNS / run_id).exists() or (ARRAYS / (run_id + ".json")).exists():
             continue
@@ -850,7 +891,8 @@ def submit(options) -> None:
     else:
         sys.exit("job submit: no free run id")
     if options.array is not None:       # the member list exists before any member is queued, so before any can end
-        array_write({"id": run_id, "name": name, "owner": owner, "backend": options.backend, "members": [member["id"] for member in members]})
+        array_write({"id": run_id, "name": name, "owner": owner, "backend": options.backend, "tasks": options.array, "pack": options.pack,
+                     "members": [member["id"] for member in members]})
     for member in members[1:]:
         create_run(member, files)
     for member in members:
@@ -1280,11 +1322,11 @@ def ls(options) -> None:
 def status(options) -> None:
     array = array_of(options.id)
     if array:
-        states = {member: state_of(member) for member in array["members"]}
         print(json.dumps({"array": array, "state": json.loads((ARRAYS / (options.id + ".state.json")).read_text())
                           if (ARRAYS / (options.id + ".state.json")).exists() else {"state": "running"},
-                          "members": {member: {key: state.get(key) for key in ("state", "exit_code", "seconds", "failed_stage", "note") if key in state}
-                                      for member, state in states.items()}}, indent=1))
+                          "members": {task: {key: state.get(key) for key in ("state", "exit_code", "seconds", "timed_out", "failed_stage", "note", "run")
+                                             if key in state and (key != "run" or array.get("pack"))}
+                                      for task, state in array_tasks(array).items()}}, indent=1))
         return
     run = RUNS / options.id
     report = {"spec": json.loads((run / "meta.json").read_text()), "state": state_of(options.id), "out": str(run / "out")}
@@ -1449,7 +1491,7 @@ def main() -> None:
     s.add_argument("--upload", action="append", default=[], metavar="FILE")
     s.add_argument("--record", action="append", default=[], metavar="CMD")
     s.add_argument("--time-cap", type=float, metavar="MINUTES")
-    s.add_argument("--array", type=int, metavar="N"); s.add_argument("--patch", metavar="FILE")
+    s.add_argument("--array", type=int, metavar="N"); s.add_argument("--pack", type=int, metavar="K"); s.add_argument("--patch", metavar="FILE")
     s.add_argument("--retry", action="store_true")
     s.add_argument("--cache", action=CacheOption, metavar="KEY"); s.add_argument("--cache-path", action=CacheOption, metavar="PATH")
     s.add_argument("--cache-save", action=CacheOption, nargs=0)

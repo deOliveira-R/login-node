@@ -418,6 +418,25 @@ class Arrays(JobCase):
         self.assertEqual(self.verdict(array_id)["state"], "finished")
         self.assertEqual(self.job("wait", array_id).returncode, 0)
 
+    def test_a_packed_array_runs_its_tasks_together_and_judges_each(self):
+        array_id = self.submit("--array", "5", "--pack", "2", "--setup", "echo once-per-runtime", "--",
+                               "echo task $JOB_TASK of $JOB_TASKS; echo $JOB_TASK > $JOB_OUT/answer.txt; sleep 3; [ $JOB_TASK != 4 ]")
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], verdict["tasks"], verdict["runs"], verdict["failed"]), ("failed", 5, 3, [array_id + "-t4"]))
+        second = self.folder(array_id + "-p2")
+        self.assertEqual(((second / "out" / "t3" / "answer.txt").read_text(), (second / "out" / "t4" / "answer.txt").read_text()), ("3\n", "4\n"))
+        self.assertEqual((second / "out" / "t3" / "log").read_text(), "task 3 of 5\n")
+        self.assertIn("[t4] task 4 of 5\n", self.log(array_id + "-p2"))
+        self.assertEqual(self.log(array_id + "-p2").count("once-per-runtime\n"), 2)       # the line that names the setup, and its output
+        result = self.result(array_id + "-p2")
+        self.assertEqual({task: ended["exit_code"] for task, ended in result["tasks"].items()}, {"3": 0, "4": 1})
+        self.assertLess(result["stages"]["command"]["seconds"], 5.5)                      # two tasks of 3 s, side by side
+        members = json.loads(self.job("status", array_id).stdout)["members"]
+        self.assertEqual({task[-2:]: member["state"] for task, member in members.items()},
+                         {"t1": "finished", "t2": "finished", "t3": "finished", "t4": "failed", "t5": "finished"})
+        self.assertEqual(members[array_id + "-t5"]["run"], array_id + "-p3")
+        self.assertNotEqual(self.job("submit", "--backend", "local", "--pack", "2", "--", "true").returncode, 0)
+
     def test_cancelling_an_array_cancels_every_member(self):
         array_id = self.submit("--array", "3", "--", "sleep 300")
         time.sleep(3)
