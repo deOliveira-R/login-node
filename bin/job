@@ -129,7 +129,9 @@ peak of memory in use and of load. The last event repeats the main ones.
          in dollars by the project. --machine is any x86 machine type the
          project's quota allows (default e2-standard-8); it is a spot machine
          unless --on-demand is given, with a 50 GB disk unless --disk says
-         otherwise (the project's disk quota is shared by all machines). A machine type is always the same processor, which a Colab
+         otherwise (the project's disk quota is shared by all machines). `job
+         machines` says what each type costs an hour and the final event of
+         a run says what the run cost ("dollars", at list price). A machine type is always the same processor, which a Colab
          runtime is not. It takes about a minute to boot and prepare. It runs
          Ubuntu 24.04 as root in /content/job like a Colab runtime, with a
          compiler, pigz and uv, but with nothing else of what Colab installs
@@ -584,6 +586,75 @@ def project() -> str:
         except OSError:
             _cached["project"] = subprocess.run(["gcloud", "config", "get", "project"], capture_output=True, text=True, timeout=60).stdout.strip()
     return _cached["project"]
+
+
+def prices(refresh: bool = False) -> dict:
+    """Google's list prices for the node's region, in dollars: per CPU hour and per GB of memory hour of
+    each machine series, spot and on demand, per GB of disk per month, and the shape of each machine type.
+    Kept in ~/jobs/prices.json and read again from Google's price list when a week old. {} if not to be had."""
+    kept = JOBS / "prices.json"
+    try:
+        known = json.loads(kept.read_text())
+    except (OSError, ValueError):
+        known = {}
+    if known and not refresh and known.get("until", 0) > time.time():
+        return known
+    try:
+        region = gce_zones()[0].rsplit("-", 1)[0]
+        series, disk, page = {}, None, ""
+        while True:     # the price list of the service "Compute Engine", all of it: some 30 000 entries
+            for attempt in range(4):
+                status, body = cloud("GET", "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?pageSize=5000"
+                                     + (f"&pageToken={urllib.parse.quote(page)}" if page else ""))
+                if status == 200:
+                    break
+                time.sleep(15)
+            else:
+                raise OSError(f"price list: HTTP {status}")
+            answer = json.loads(body)
+            for item in answer.get("skus", []):
+                if region not in item["serviceRegions"] or item["category"]["usageType"] not in ("OnDemand", "Preemptible"):
+                    continue
+                match = re.fullmatch(r"(Spot Preemptible )?(\w+)( AMD| Arm)? Instance (Core|Ram) running in .*", item["description"])
+                if not match:           # two series are not named by their letters in the list
+                    match = re.fullmatch(r"(Spot Preemptible )?(Compute optimized|N1 Predefined)( Instance)? (Core|Ram) running in .*", item["description"])
+                    name = {"Compute optimized": "c2", "N1 Predefined": "n1"}.get(match[2]) if match else None
+                else:
+                    name = match[2].lower()
+                if not match and item["description"] != "Balanced PD Capacity":
+                    continue
+                try:
+                    rate = item["pricingInfo"][0]["pricingExpression"]["tieredRates"][-1]["unitPrice"]
+                except (IndexError, KeyError):
+                    continue
+                dollars = int(rate.get("units", 0)) + rate.get("nanos", 0) / 1e9
+                if match:
+                    series.setdefault(name, {}).setdefault("spot" if match[1] else "on_demand", {})[match[4].lower()] = dollars
+                elif item["description"] == "Balanced PD Capacity":
+                    disk = dollars
+            page = answer.get("nextPageToken", "")
+            if not page:
+                break
+        listed = subprocess.run(["gcloud", "compute", "machine-types", "list", "--project", project(), "--zones", gce_zones()[0],
+                                 "--format", "json(name,guestCpus,memoryMb)"], capture_output=True, text=True, timeout=120)
+        shapes = {item["name"]: [item["guestCpus"], round(item["memoryMb"] / 1024, 2)] for item in json.loads(listed.stdout or "[]")}
+        if not series or not shapes:
+            raise OSError("price list: nothing found")
+        known = {"time": time.strftime("%Y-%m-%d"), "until": time.time() + 7 * 86400, "region": region, "series": series, "disk_gb_month": disk, "shapes": shapes}
+        kept.write_text(json.dumps(known, indent=1) + "\n")
+    except Exception:
+        pass            # prices are a convenience: an old list, or none, never stops a run
+    return known
+
+
+def dollars_an_hour(machine: str | None, spot: bool = True, disk_gb: int = 0, known: dict | None = None) -> float | None:
+    """What a machine of this type costs an hour at list price, with its disk; None if the price list does not say."""
+    known = prices() if known is None else known
+    rate = known.get("series", {}).get((machine or "").split("-")[0], {}).get("spot" if spot else "on_demand", {})
+    shape = known.get("shapes", {}).get(machine or "")
+    if not shape or "core" not in rate or "ram" not in rate:
+        return None
+    return shape[0] * rate["core"] + shape[1] * rate["ram"] + disk_gb * (known.get("disk_gb_month") or 0) / 730
 
 
 def gce_zones() -> list[str]:
@@ -1100,6 +1171,12 @@ def run(options) -> None:
                 more["compute_units"] = round(seconds / 3600 * colab_rate(machine_of(meta)), 4)
             if meta["backend"] == "gce":
                 more.update(spot=meta.get("spot", True), machine_hours=round(seconds / 3600, 4))
+                try:        # at list price, for the time this run held its machine: what the billing report will say, nearly
+                    hourly = dollars_an_hour(machine_of(meta), meta.get("spot", True), meta.get("disk_gb") or 50)
+                    if hourly:
+                        more["dollars"] = round(seconds / 3600 * hourly, 4)
+                except Exception:
+                    pass
             try:
                 machine_seen(meta, directory)
             except Exception:
@@ -1355,9 +1432,17 @@ def machines(options) -> None:
             continue
         if options.all or series in ("e2", "n2", "n2d", "c2", "c2d", "c3", "c3d", "n4", "c4", "t2d"):
             families.setdefault(family, []).append((item["guestCpus"], item["memoryMb"] / 1024, item["name"]))
+    known = prices()
+
+    def priced(name: str) -> str:
+        spot, on_demand = dollars_an_hour(name, True, known=known), dollars_an_hour(name, False, known=known)
+        return f" ${spot:.2f}|{on_demand:.2f}" if spot and on_demand else ""
+
     for family, shapes in sorted(families.items()):
-        print(f"  {family:16} " + "  ".join(f"{name.rsplit('-', 1)[1]}: {memory:g} GB" for cpus, memory, name in sorted(shapes)))
-    print("  (TYPE is FAMILY-CPUS, as in e2-standard-8. x86 only; the image is Ubuntu 24.04. Prices: Google's Compute Engine price list.)")
+        print(f"  {family:16} " + "  ".join(f"{name.rsplit('-', 1)[1]}: {memory:g} GB{priced(name)}" for cpus, memory, name in sorted(shapes)))
+    print("  (TYPE is FAMILY-CPUS, as in e2-standard-8. x86 only; the image is Ubuntu 24.04."
+          + (f" $ spot|on demand an hour, list prices of {known['time']}; the disk adds ${(known.get('disk_gb_month') or 0) * 50 / 730:.3f} an hour for 50 GB.)"
+             if known else " Prices: Google's Compute Engine price list.)"))
     for key in sorted(seen):
         if key.startswith("gce:"):
             print(f"  {key[4:]:16} {found(key)}")
@@ -1459,7 +1544,7 @@ def report_text(day: str) -> str:
     owners: dict[str, dict] = {}
     waits, waited, hours, lines = 0, [], {}, []
     for run_id, event in last.items():
-        row = owners.setdefault(event.get("owner") or "(no owner)", {"runs": 0, "finished": 0, "failed": 0, "cancelled": 0, "lost": 0, "units": 0.0, "hours": 0.0, "machine_hours": 0.0})
+        row = owners.setdefault(event.get("owner") or "(no owner)", {"runs": 0, "finished": 0, "failed": 0, "cancelled": 0, "lost": 0, "units": 0.0, "hours": 0.0, "machine_hours": 0.0, "dollars": 0.0})
         row["runs"] += 1
         row[event["state"]] += 1
         row["lost"] += bool(event.get("infrastructure"))
@@ -1467,6 +1552,7 @@ def report_text(day: str) -> str:
         row["hours"] += event.get("seconds", 0) / 3600
         if event["backend"] == "gce":
             row["machine_hours"] += event.get("machine_hours", 0)
+            row["dollars"] += event.get("dollars", 0)
             kind = f"{event.get('machine')}{'' if event.get('spot', True) else ' on demand'}"
             hours[kind] = hours.get(kind, 0) + event.get("machine_hours", 0)
         try:        # refused allocations are at the head of a run's log
@@ -1483,13 +1569,13 @@ def report_text(day: str) -> str:
     text = [f"Jobs that ended on {day}", ""]
     if not last:
         return "\n".join(text + ["No run ended that day."]) + "\n"
-    text.append(f"{'owner':16} {'runs':>5} {'ok':>5} {'failed':>7} {'cancelled':>10} {'lost':>5} {'run hours':>10} {'Colab units':>12} {'GCE hours':>10}")
+    text.append(f"{'owner':16} {'runs':>5} {'ok':>5} {'failed':>7} {'cancelled':>10} {'lost':>5} {'run hours':>10} {'Colab units':>12} {'GCE hours':>10} {'GCE $':>8}")
     for owner, row in sorted(owners.items()):
         text.append(f"{owner:16} {row['runs']:>5} {row['finished']:>5} {row['failed']:>7} {row['cancelled']:>10} {row['lost']:>5} {row['hours']:>10.1f} "
-                    f"{row['units']:>12.2f} {row['machine_hours']:>10.1f}")
-    total = {key: sum(row[key] for row in owners.values()) for key in ("runs", "finished", "failed", "cancelled", "lost", "hours", "units", "machine_hours")}
+                    f"{row['units']:>12.2f} {row['machine_hours']:>10.1f} {row['dollars']:>8.2f}")
+    total = {key: sum(row[key] for row in owners.values()) for key in ("runs", "finished", "failed", "cancelled", "lost", "hours", "units", "machine_hours", "dollars")}
     text.append(f"{'all':16} {total['runs']:>5} {total['finished']:>5} {total['failed']:>7} {total['cancelled']:>10} {total['lost']:>5} {total['hours']:>10.1f} "
-                f"{total['units']:>12.2f} {total['machine_hours']:>10.1f}")
+                f"{total['units']:>12.2f} {total['machine_hours']:>10.1f} {total['dollars']:>8.2f}")
     text += ["", "\"failed\" counts every run that did not end with exit code 0; \"lost\" are those among them that failed for a reason",
              "not the job's own (a runtime or a transfer lost, an allocation refused)."]
     try:
@@ -1499,7 +1585,7 @@ def report_text(day: str) -> str:
         pass
     if hours:
         text += ["", "Compute Engine machine hours: " + ", ".join(f"{kind} {amount:.2f}" for kind, amount in sorted(hours.items()))
-                 + " (dollars are in the project's billing report, label purpose=job)"]
+                 + " (dollars are at list price for the time each run held its machine; what was charged is in the project's billing report, label purpose=job)"]
     text += ["", f"Allocations refused and asked again: {waits}" + (" -- " + ", ".join(waited[:12]) if waited else "")]
     if lines:
         text += ["", "Runs lost for a reason not their own:"] + lines[:30]
@@ -1573,6 +1659,7 @@ def main() -> None:
     l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("-f", "--follow", action="store_true"); l.add_argument("id")
     commands.add_parser("watch").set_defaults(action=watch)
     commands.add_parser("usage").set_defaults(action=usage)
+    commands.add_parser("prices").set_defaults(action=lambda options: print(json.dumps({key: value for key, value in prices(refresh=True).items() if key != "shapes"}, indent=1)))
     p = commands.add_parser("report"); p.set_defaults(action=report); p.add_argument("--day", metavar="YYYY-MM-DD")
     p.add_argument("--save", action="store_true"); p.add_argument("--mail", action="store_true")
     p = commands.add_parser("machines"); p.set_defaults(action=machines); p.add_argument("--all", action="store_true")

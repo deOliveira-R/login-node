@@ -20,6 +20,7 @@ RUNNER="${RUNNER_NAME:-job-runner}@$PROJECT.iam.gserviceaccount.com"
 g() { gcloud --project "$PROJECT" --quiet "$@"; }
 
 g services enable compute.googleapis.com
+g services enable cloudbilling.googleapis.com   # to read Google's public price list: `job machines` and each run say dollars
 g projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$NODE" \
   --role roles/compute.instanceAdmin.v1 --condition=None >/dev/null
 g iam service-accounts add-iam-policy-binding "$RUNNER" --member "serviceAccount:$NODE" \

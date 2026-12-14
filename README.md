@@ -56,7 +56,8 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     Colab runtime (CPU, high memory, or a GPU), or a Compute Engine machine
     of any type the project's quota allows, made for the run and deleted
     after it, spot unless `--on-demand`. `job machines` lists what can be
-    asked for.
+    asked for, with the list price of each machine type an hour; a run on
+    Compute Engine says in its final event what it cost (`dollars`).
   - A run has an owner (`--owner`, or `$JOB_OWNER`); `job ls --mine` lists
     one's own and `job cancel` refuses another's without `--force`.
 
