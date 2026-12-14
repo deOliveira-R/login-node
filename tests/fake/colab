@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""A stand-in for the Colab CLI, for the tests: sessions are folders under $FAKE_COLAB.
+
+It answers the commands `job` uses (new, upload, exec, download, stop, sessions, usage) with the
+real CLI's words where `job` reads them. $FAKE_COLAB/refuse holds lines to refuse the next
+allocations with, one per `new`: "crowded" (the account has too many sessions) or "busy" (HTTP 503).
+"""
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+home = Path(os.environ["FAKE_COLAB"])
+command, arguments = sys.argv[1], sys.argv[2:]
+session = arguments[arguments.index("--session") + 1] if "--session" in arguments else None
+plain = [word for index, word in enumerate(arguments) if not word.startswith("--") and (index == 0 or arguments[index - 1] not in ("--session", "--timeout", "--file", "--gpu", "--tpu"))]
+
+
+def inside(remote: str) -> Path:
+    return home / session / remote.lstrip("/")
+
+
+if command == "new":
+    refusals = (home / "refuse").read_text().split() if (home / "refuse").exists() else []
+    if refusals:
+        (home / "refuse").write_text("\n".join(refusals[1:]))
+        print("[colab] Allocation refused (precondition failed). This can mean too many active sessions." if refusals[0] == "crowded"
+              else "[colab] HTTP 503 from the assignment service; giving up after 3 retries.")
+        sys.exit(1)
+    (home / session / "content").mkdir(parents=True)
+    (home / session / "flags").write_text(" ".join(arguments))
+    print("[colab] Session READY.")
+elif command == "upload":
+    shutil.copy2(plain[0], inside(plain[1]))
+elif command == "exec":
+    sys.exit(subprocess.run([sys.executable, arguments[arguments.index("--file") + 1]], env=dict(os.environ, JOB_ROOT=str(inside("/content/job")))).returncode)
+elif command == "download":
+    if not inside(plain[0]).is_file():
+        print(f"[colab] Download failed: File or directory not found: {plain[0]}")
+        sys.exit(1)
+    shutil.copy2(inside(plain[0]), plain[1])
+elif command == "stop":
+    shutil.rmtree(home / session, ignore_errors=True)
+    print("[colab] Session terminated.")
+elif command == "sessions":
+    for folder in sorted(home.iterdir()):
+        if folder.is_dir():
+            print(f"[{folder.name}] m-fake | Hardware: CPU | Shape: Standard | Variant: DEFAULT")
+elif command == "usage":
+    print("Current balance: 500.00 compute units")
+    if (home / "rate").exists():
+        print(f"Usage rate: {(home / 'rate').read_text().strip()}/hr")
+else:
+    sys.exit(f"fake colab: no command {command}")

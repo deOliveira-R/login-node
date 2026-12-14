@@ -128,8 +128,8 @@ peak of memory in use and of load. The last event repeats the main ones.
   gce    A Compute Engine machine made for the run and deleted after it, paid
          in dollars by the project. --machine is any x86 machine type the
          project's quota allows (default e2-standard-8); it is a spot machine
-         unless --on-demand is given, with a 100 GB disk unless --disk says
-         otherwise. A machine type is always the same processor, which a Colab
+         unless --on-demand is given, with a 50 GB disk unless --disk says
+         otherwise (the project's disk quota is shared by all machines). A machine type is always the same processor, which a Colab
          runtime is not. It takes about a minute to boot and prepare. It runs
          Ubuntu 24.04 as root in /content/job like a Colab runtime, with a
          compiler, pigz and uv, but with nothing else of what Colab installs
@@ -185,7 +185,7 @@ COLAB_ROOT = "/content/job"
 STARTUP = HERE.parent.parent / "lib" / "gce-startup.sh"
 # What a job may ask Colab for: a CPU runtime, or one with an accelerator; most come in a high-memory shape too.
 COLAB_GPUS, COLAB_TPUS, COLAB_ONE_SHAPE = ("t4", "l4", "g4", "a100", "h100"), ("v5e1", "v6e1"), ("l4", "v5e1", "v6e1")
-CU_PER_HOUR = {"cpu": 0.08, "cpu-highmem": 0.26}    # measured 2026-12-13; an accelerator's rate is not recorded until measured
+CU_PER_HOUR = {"cpu": 0.08, "cpu-highmem": 0.26}    # measured 2026-12-13; another machine's rate is measured by its first run
 DEFAULT_MACHINE = {"colab": "cpu", "gce": "e2-standard-8", "local": None}
 INSTANCE_PREFIX = "job-"
 GCE_IMAGE = ("ubuntu-2404-lts-amd64", "ubuntu-os-cloud")     # the release Colab runtimes run
@@ -196,6 +196,7 @@ GCE_CHECKPOINT = 2                          # minutes; a spot machine can go at 
 CHUNK = 64 << 20                            # as in lib/job_runner.py: the cache is moved in pieces
 ALLOCATE_COOLDOWN = int(os.environ.get("JOB_ALLOCATE_COOLDOWN", 60))     # seconds between two `colab new`, each of which retries by itself
 ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then the run fails as an infrastructure failure
+CROWDED_RECHECK = int(os.environ.get("JOB_CROWDED_RECHECK", 600))        # seconds before asking again while our own sessions fill the account
 STORAGE = Path(os.environ.get("JOB_STORAGE", Path.home() / ".config" / "login-node" / "job-storage.env"))
 TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
 GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
@@ -212,6 +213,18 @@ def plain(name: str) -> bool:
 def machine_of(meta: dict) -> str | None:
     """The kind of machine a run asked for; a run submitted before --machine said only whether it wanted high memory."""
     return meta.get("machine") or ({True: "cpu-highmem", False: "cpu"}[bool(meta.get("high_mem"))] if meta["backend"] == "colab" else None)
+
+
+def machines_seen() -> dict:
+    try:
+        return json.loads((JOBS / "machines.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def colab_rate(machine: str | None) -> float | None:
+    """Compute units per hour of a Colab machine: measured by hand for the CPU ones, by its first run for the others."""
+    return CU_PER_HOUR.get(machine) or machines_seen().get(f"colab:{machine}", {}).get("rate")
 
 
 def colab_flags(machine: str) -> list[str] | None:
@@ -405,7 +418,7 @@ class Colab:
 
     def __init__(self, meta: dict, run: Path, log):
         self.root, self.log, self.session, self.machine = COLAB_ROOT, log, SESSION_PREFIX + meta["id"], machine_of(meta)
-        self.created = False
+        self.created, self.path = False, run / "log"
 
     def colab(self, *arguments: str, timeout: float | None = None, attempts: int = 1) -> int:
         for attempt in range(attempts):
@@ -418,17 +431,64 @@ class Colab:
 
     def start(self) -> None:
         self.created = True      # set first: a create that fails half-way may still have left a session to stop
-        # Colab refuses an allocation now and then (HTTP 503) without saying whether it lacks capacity
-        # or is limiting the account. `colab new` asks three more times by itself (after 10, 20 and
-        # 40 s); when that is refused too, wait for the cooldown and let it try again.
-        for attempt in range(1, ALLOCATE_ATTEMPTS + 1):
-            if self.colab("new", "--session", self.session, *(colab_flags(self.machine) or []), timeout=900) == 0:
+        # Colab refuses an allocation now and then, in two ways it tells apart:
+        # - HTTP 503, without saying whether it lacks capacity or is limiting the account. `colab new` asks
+        #   three more times by itself (after 10, 20 and 40 s); when that is refused too, wait for the cooldown
+        #   and let it try again, ALLOCATE_ATTEMPTS times at most.
+        # - "precondition failed": too many sessions open (it took a fourth only sometimes while three of ours
+        #   were open, 2026-12-14). Asking every minute cannot help and is the hammering to avoid: wait until
+        #   one of our sessions has ended, or CROWDED_RECHECK seconds, and ask then. This wait is not counted:
+        #   the run is in a queue behind our own runs, as it would be with a smaller cap.
+        attempt = 0
+        while True:
+            position = self.path.stat().st_size
+            with open(JOBS / "colab-new.lock", "w") as lock:       # one creation at a time: the CLI keeps its sessions in one file
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                created = self.colab("new", "--session", self.session, *(colab_flags(self.machine) or []), timeout=900) == 0
+            if created:
+                try:
+                    self.measure()
+                except Exception:
+                    pass
                 return
-            if attempt < ALLOCATE_ATTEMPTS:
-                self.log.write(f"[job] no runtime (attempt {attempt} of {ALLOCATE_ATTEMPTS}); asking again in {ALLOCATE_COOLDOWN} s\n".encode())
+            self.log.flush()
+            with open(self.path, "rb") as stream:
+                stream.seek(position)
+                said = stream.read()
+            others = [session for session in colab_sessions() if session.startswith(SESSION_PREFIX) and session != self.session]
+            if b"precondition failed" in said and others:
+                self.log.write(f"[job] Colab opens no more sessions while {len(others)} of ours are open; waiting for one to end\n".encode())
                 self.log.flush()
-                time.sleep(ALLOCATE_COOLDOWN)
-        raise AllocationRefused(f"Colab refused to allocate a runtime {ALLOCATE_ATTEMPTS} times")
+                waited = 0
+                while waited < CROWDED_RECHECK and len([session for session in colab_sessions() if session.startswith(SESSION_PREFIX) and session != self.session]) >= len(others):
+                    time.sleep(ALLOCATE_COOLDOWN)
+                    waited += ALLOCATE_COOLDOWN
+                continue
+            attempt += 1
+            if attempt >= ALLOCATE_ATTEMPTS:
+                raise AllocationRefused(f"Colab refused to allocate a runtime {ALLOCATE_ATTEMPTS} times")
+            self.log.write(f"[job] no runtime (attempt {attempt} of {ALLOCATE_ATTEMPTS}); asking again in {ALLOCATE_COOLDOWN} s\n".encode())
+            self.log.flush()
+            time.sleep(ALLOCATE_COOLDOWN)
+
+    def measure(self) -> None:
+        """The first run on a kind of machine finds what it costs: Colab says the account's usage rate, and this
+        session's share is what the other sessions, all of known rate, do not explain."""
+        if colab_rate(self.machine) is not None:
+            return
+        others = [session[len(SESSION_PREFIX):] for session in colab_sessions() if session.startswith(SESSION_PREFIX) and session != self.session]
+        rates = [colab_rate(machine_of(json.loads((RUNS / run_id / "meta.json").read_text()))) if (RUNS / run_id / "meta.json").exists() else None for run_id in others]
+        listing = subprocess.run(["colab", "usage"], capture_output=True, text=True, timeout=60).stdout
+        total = float(next(line.split(":")[1].split("/")[0] for line in listing.splitlines() if line.startswith("Usage rate")))
+        if None in rates or total - sum(rates) <= 0:
+            return
+        with open(JOBS / "machines.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            seen = machines_seen()
+            seen.setdefault(f"colab:{self.machine}", {"cpu_models": {}})["rate"] = round(total - sum(rates), 2)
+            (JOBS / "machines.json").write_text(json.dumps(seen, indent=1) + "\n")
+        self.log.write(f"[job] a {self.machine} runtime uses {total - sum(rates):.2f} compute units per hour (measured now)\n".encode())
+        self.log.flush()
 
     def put(self, local: Path, suffix: str) -> None:
         # A session just made sometimes refuses its first uploads for some seconds ("File or directory not found").
@@ -610,7 +670,7 @@ class Gce:
                    "--provisioning-model", "SPOT" if meta.get("spot", True) else "STANDARD",
                    "--instance-termination-action", "DELETE", "--max-run-duration", f"{int(minutes * 60)}s",
                    "--image-family", GCE_IMAGE[0], "--image-project", GCE_IMAGE[1],
-                   "--boot-disk-size", f"{meta.get('disk_gb') or 100}GB", "--boot-disk-type", "pd-balanced",
+                   "--boot-disk-size", f"{meta.get('disk_gb') or 50}GB", "--boot-disk-type", "pd-balanced",
                    "--service-account", account, "--scopes", "cloud-platform", "--no-restart-on-failure", "--labels", labels,
                    "--metadata", f"job-id={meta['id']},job-bucket={self.bucket},job-files={' '.join(self.files)}",
                    "--metadata-from-file", f"startup-script={STARTUP},job-spec={self.run / 'meta.json'},job-runner={RUNNER}"]
@@ -772,7 +832,7 @@ def create_run(meta: dict, files: dict[str, Path]) -> None:
 
 def enqueue(meta: dict) -> None:
     # Only the run id is on the queue's command line: the spec, with its environment, stays in the run folder.
-    group = meta["backend"] if meta["backend"] in ("colab", "gce") else "default"
+    group = os.environ.get("JOB_GROUP") or (meta["backend"] if meta["backend"] in ("colab", "gce") else "default")     # JOB_GROUP: for the tests
     task = pueue("add", "--print-task-id", "--group", group, "--label", "job:" + meta["id"], "--",
                  shlex.join([sys.executable, str(HERE), "_run", meta["id"]])).strip()
     (RUNS / meta["id"] / "pueue-task").write_text(task + "\n")
@@ -1026,8 +1086,8 @@ def run(options) -> None:
                     more["note"] = (more.get("note", "") + f"; checkpoint: {error}").lstrip("; ")
             seconds = round(time.monotonic() - began, 1)
             more["machine"] = machine_of(meta)
-            if meta["backend"] == "colab" and machine_of(meta) in CU_PER_HOUR:
-                more["compute_units"] = round(seconds / 3600 * CU_PER_HOUR[machine_of(meta)], 4)
+            if meta["backend"] == "colab" and colab_rate(machine_of(meta)):
+                more["compute_units"] = round(seconds / 3600 * colab_rate(machine_of(meta)), 4)
             if meta["backend"] == "gce":
                 more.update(spot=meta.get("spot", True), machine_hours=round(seconds / 3600, 4))
             try:
@@ -1065,10 +1125,7 @@ def machine_seen(meta: dict, directory: Path) -> None:
     facts = json.loads((directory / "result.json").read_text())["machine"]
     with open(JOBS / "machines.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            seen = json.loads((JOBS / "machines.json").read_text())
-        except (OSError, ValueError):
-            seen = {}
+        seen = machines_seen()
         entry = seen.setdefault(f"{meta['backend']}:{machine_of(meta)}", {"cpu_models": {}})
         entry.update(cores=facts.get("cores"), physical_cores=facts.get("physical_cores"), memory_mb=facts.get("memory_mb"),
                      gpus=facts.get("gpus"), last=meta["id"])
@@ -1244,14 +1301,11 @@ def peek(options) -> None:
 
 def machines(options) -> None:
     """What a job can ask for with --machine, on each backend, and what runs have found those machines to be."""
-    try:
-        seen = json.loads((JOBS / "machines.json").read_text())
-    except (OSError, ValueError):
-        seen = {}
+    seen = machines_seen()
 
     def found(key: str) -> str:
         entry = seen.get(key)
-        if not entry:
+        if not entry or "cores" not in entry:
             return "not used yet"
         models = ", ".join(f"{model} ({count})" for model, count in sorted(entry["cpu_models"].items(), key=lambda pair: -pair[1]))
         return (f"{entry.get('cores')} CPUs ({entry.get('physical_cores')} cores), {(entry.get('memory_mb') or 0) / 1024:.0f} GB"
@@ -1259,7 +1313,7 @@ def machines(options) -> None:
 
     print("colab   --backend colab --machine NAME   (compute units per hour where measured)")
     for name in ["cpu", "cpu-highmem"] + [gpu + suffix for gpu in COLAB_GPUS for suffix in (("",) if gpu in COLAB_ONE_SHAPE else ("", "-highmem"))] + list(COLAB_TPUS):
-        rate = f"{CU_PER_HOUR[name]:.2f} CU/h" if name in CU_PER_HOUR else "rate not measured"
+        rate = f"{colab_rate(name):.2f} CU/h" if colab_rate(name) else "rate not measured"
         print(f"  {name:14} {rate:18} {found('colab:' + name)}")
     print("  Which accelerators the account may have depends on its Colab plan; a refused one fails the run at allocation.")
     if not storage().get("JOB_BUCKET_ACCOUNT"):
@@ -1406,7 +1460,8 @@ def report_text(day: str) -> str:
             hours[kind] = hours.get(kind, 0) + event.get("machine_hours", 0)
         try:        # refused allocations are at the head of a run's log
             with open(RUNS / run_id / "log", "rb") as stream:
-                refused = stream.read(256 * 1024).count(b"; asking again in ")
+                head = stream.read(256 * 1024)
+                refused = head.count(b"; asking again in ") + head.count(b"waiting for one to end")
         except OSError:
             refused = 0
         if refused:
