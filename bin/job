@@ -1075,6 +1075,14 @@ def run(options) -> None:
             code, more = 124, {"timed_out": True, "note": "stopped by the node: the runtime did not end at its time cap"}
         except AllocationRefused as error:      # infrastructure, but asking again at once would be hammering
             more = {"infrastructure": True, "allocation_refused": True, "note": str(error)}
+            try:                                # `job machines` says when a kind of machine was last not to be had
+                with open(JOBS / "machines.lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    seen = machines_seen()
+                    seen.setdefault(f"{meta['backend']}:{machine_of(meta)}", {"cpu_models": {}})["refused"] = time.strftime("%Y-%m-%d %H:%M")
+                    (JOBS / "machines.json").write_text(json.dumps(seen, indent=1) + "\n")
+            except Exception:
+                pass
         except Exception as error:      # a failed upload or token: infrastructure
             more = {"infrastructure": True, "note": str(error)}
         finally:
@@ -1308,10 +1316,11 @@ def machines(options) -> None:
     def found(key: str) -> str:
         entry = seen.get(key)
         if not entry or "cores" not in entry:
-            return "not used yet"
+            return f"refused on {entry['refused']}, never obtained" if entry and entry.get("refused") else "not used yet"
         models = ", ".join(f"{model} ({count})" for model, count in sorted(entry["cpu_models"].items(), key=lambda pair: -pair[1]))
         return (f"{entry.get('cores')} CPUs ({entry.get('physical_cores')} cores), {(entry.get('memory_mb') or 0) / 1024:.0f} GB"
-                + (f", {'; '.join(entry['gpus'])}" if entry.get("gpus") else "") + f"; seen: {models}")
+                + (f", {'; '.join(entry['gpus'])}" if entry.get("gpus") else "") + f"; seen: {models}"
+                + (f"; last refused {entry['refused']}" if entry.get("refused") else ""))
 
     print("colab   --backend colab --machine NAME   (compute units per hour where measured)")
     for name in ["cpu", "cpu-highmem"] + [gpu + suffix for gpu in COLAB_GPUS for suffix in (("",) if gpu in COLAB_ONE_SHAPE else ("", "-highmem"))] + list(COLAB_TPUS):

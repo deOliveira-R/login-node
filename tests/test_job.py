@@ -551,6 +551,7 @@ class ColabBackend(JobCase):
         (self.colab / "refuse").unlink()
         self.assertEqual((state["state"], state["allocation_refused"]), ("failed", True))
         self.assertNotIn("retried_as", state)
+        self.assertIn("refused", next(line for line in self.job("machines").stdout.splitlines() if line.split()[:1] == ["cpu"]))
 
 
 class Machines(unittest.TestCase):
