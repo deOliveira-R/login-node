@@ -19,7 +19,7 @@ modification times (cargo, make) then rebuild exactly those, as on a
 developer's machine. Caching a build directory without its checkout would pair
 old build products with freshly dated sources and rebuild everything.
 """
-import json, os, platform, shutil, signal, subprocess, tarfile, threading, time
+import hashlib, json, os, platform, shutil, signal, subprocess, tarfile, threading, time
 from pathlib import Path
 
 CHUNK = 64 << 20         # the cache travels in pieces: one large transfer to or from a runtime times out
@@ -111,6 +111,8 @@ def main() -> None:
     began = time.monotonic()
     deadline = began + spec["time_cap_minutes"] * 60 if spec.get("time_cap_minutes") else None
     environment = {**os.environ, **spec.get("env", {}), "JOB_ID": spec["id"], "JOB_ROOT": str(root), "JOB_OUT": str(out)}
+    if spec.get("array"):
+        environment.update(JOB_TASK=str(spec["array"]["task"]), JOB_TASKS=str(spec["array"]["tasks"]), JOB_ARRAY=spec["array"]["id"])
     if spec.get("bucket"):      # the job's own commands may use the bucket too (gcloud reads the token file)
         environment.update(JOB_BUCKET=spec["bucket"], JOB_BUCKET_TOKEN_FILE=f"{root}.token",
                            CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=f"{root}.token")
@@ -144,14 +146,20 @@ def main() -> None:
         source = work / "src"
         # Every branch and tag is fetched, so a revision on any of them is found, by full or short hash.
         # A commit on none of them is asked for by its full hash, which hosts such as GitHub answer.
-        checkout = ('{ git -C src checkout --quiet --detach $JOB_REV 2>/dev/null'
-                    ' || { git -C src fetch --quiet --filter=blob:none origin "$JOB_REV" && git -C src checkout --quiet --detach FETCH_HEAD; }; }')
+        checkout = ('{ git -C src checkout --quiet --force --detach $JOB_REV 2>/dev/null'
+                    ' || { git -C src fetch --quiet --filter=blob:none origin "$JOB_REV" && git -C src checkout --quiet --force --detach FETCH_HEAD; }; }')
         clone = 'git clone --quiet --filter=blob:none --no-checkout "$JOB_REPO" src && ' + checkout
         if (source / ".git").exists():       # a restored checkout: move it to the revision, touching only what changed
+            # (--force: a tracked file an earlier job modified goes back to what the revision says)
             clone = ('git -C src remote set-url origin "$JOB_REPO" && git -C src fetch --quiet --prune --tags origin && '
-                     + (checkout if spec.get("rev") else 'git -C src checkout --quiet --detach origin/HEAD'))
+                     + (checkout if spec.get("rev") else 'git -C src checkout --quiet --force --detach origin/HEAD'))
         environment.update(JOB_REPO=spec["repo"], JOB_REV=spec.get("rev") or "")
         stages.append(("clone", clone, work))
+        patch = Path(f"{root}.patch")
+        if spec.get("patch"):
+            result["patch_sha256"] = hashlib.sha256(patch.read_bytes()).hexdigest()
+            environment["JOB_PATCH"] = str(patch)
+            stages.append(("patch", 'git apply --whitespace=nowarn "$JOB_PATCH"', source))
     if spec.get("setup"):
         stages.append(("setup", spec["setup"], source))
     stages.append(("command", spec["command"], source))
@@ -173,7 +181,7 @@ def main() -> None:
         result["records"][command] = (done.stdout + done.stderr).strip()
 
     present = [path for path in cache_paths if Path("/" + path).exists()]
-    if (spec.get("cache") or {}).get("save") and present and not timed_out and failed_stage in (None, "command"):
+    if (spec.get("cache") or {}).get("save") and present and not timed_out and failed_stage in (None, "command") and not spec.get("patch"):
         started = time.monotonic()
         done = subprocess.run(["tar", "-I", archive_tool(), "-cf", str(cache_file), "-C", "/", *present])
         if done.returncode == 0 and cache_object:

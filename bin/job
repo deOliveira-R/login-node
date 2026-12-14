@@ -4,11 +4,14 @@
     job submit [--name N] [--repo URL [--rev REV]] [--setup CMD] [--env K=V]...
                [--upload FILE]... [--record CMD]... [--time-cap MINUTES]
                [--cache KEY --cache-path PATH... [--cache-save]]
+               [--patch FILE] [--array N] [--retry]
                [--high-mem] [--backend colab|local] -- COMMAND...
     job ls                 the runs, oldest first, with their latest state
-    job status ID          a run's spec, latest event and result, as JSON
+    job status ID          a run's spec, latest event and result, as JSON; for an
+                           array, its members and their states
     job log [-f] ID        print a run's log (-f: follow it while it runs)
-    job cancel ID          stop a queued or running run and release its runtime
+    job cancel ID          stop a queued or running run (or every member of an
+                           array) and release its runtime
     job watch              one line per event, as it happens (never exits)
     job cache ls           the caches: size, when written, by which run, at which revision
     job cache rm KEY       delete a cache
@@ -33,6 +36,22 @@ together with its build directory (see lib/job_runner.py for why).
 `--rev` is a branch, a tag or a commit hash (short or full) on any branch or
 tag of the repository; a commit on none of them needs its full hash.
 
+`--patch FILE` applies a diff to the checkout after the clone, to run a tree
+that is not committed: make it with `git add -A && git diff --cached --binary
+HEAD` and give the commit it was made against as --rev. Its SHA-256 is kept in
+result.json. It cannot be combined with --cache-save.
+
+`--array N` queues N runs of the same job, ID-t1 to ID-tN. Each has $JOB_TASK
+(1..N) and $JOB_TASKS (N) to choose its share of the work, its own runtime and
+its own run folder. When the last one ends, one more event is written under
+the array's ID: finished if all finished, else failed or cancelled, with the
+lists of failed and cancelled members. `job status ID` and `job cancel ID`
+take the array's ID. The queue's cap still decides how many run at once.
+
+`--retry` queues the job once more (as ID-r1) if it fails for a reason that is
+not its own: the runtime or a transfer was lost. A failing command, a time cap
+and a refused allocation are never retried.
+
 The job bucket is named in ~/.config/login-node/job-storage.env (JOB_BUCKET,
 JOB_BUCKET_ACCOUNT; see gce/job-storage.sh). For each run the node mints a
 short-lived token for that account, which reaches the bucket's objects and
@@ -51,11 +70,11 @@ download the results, stop. The stop is in a `finally`, cancel goes through the
 same path, and a sweep after every run stops any session of ours left without
 an owner. The exit code recorded is the command's own.
 """
-import argparse, json, os, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
+import argparse, fcntl, json, os, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 
 JOBS = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs"))
-RUNS, EVENTS, CACHE = JOBS / "runs", JOBS / "events.jsonl", JOBS / "cache"
+RUNS, EVENTS, CACHE, ARRAYS = JOBS / "runs", JOBS / "events.jsonl", JOBS / "cache", JOBS / "arrays"
 HERE = Path(__file__).resolve()
 RUNNER = HERE.parent.parent / "lib" / "job_runner.py"
 SESSION_PREFIX = "job-"
@@ -74,6 +93,10 @@ class Cancelled(Exception):
     pass
 
 
+class AllocationRefused(RuntimeError):
+    pass
+
+
 def emit(meta: dict, state: str, **more) -> None:
     """Append one event line (a single short write under O_APPEND is atomic) and keep it as the run's state."""
     run = RUNS / meta["id"]
@@ -82,6 +105,57 @@ def emit(meta: dict, state: str, **more) -> None:
     with open(EVENTS, "a") as stream:
         stream.write(json.dumps(event) + "\n")
     (run / "state.json").write_text(json.dumps(event) + "\n")
+    if state in TERMINAL and meta.get("array"):
+        array_settle(meta["array"]["id"])
+
+
+# An array is N runs of one job, told apart by $JOB_TASK (1..N of $JOB_TASKS), with one verdict.
+
+def array_of(array_id: str) -> dict | None:
+    try:
+        return json.loads((ARRAYS / (array_id + ".json")).read_text())
+    except OSError:
+        return None
+
+
+def array_write(array: dict) -> None:
+    partial = ARRAYS / (array["id"] + ".json.new")
+    partial.write_text(json.dumps(array, indent=1) + "\n")
+    partial.replace(ARRAYS / (array["id"] + ".json"))
+
+
+def array_replace(array_id: str, old: str, new: str) -> None:
+    """A member resubmitted after an infrastructure failure gives its place to the new run."""
+    with open(ARRAYS / (array_id + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        array = array_of(array_id)
+        array["members"] = [new if member == old else member for member in array["members"]]
+        array_write(array)
+
+
+def array_settle(array_id: str) -> None:
+    """Once every member has ended, write the array's one event. Called after each member's
+    last event; members may end together, so the marker file decides who writes it."""
+    array = array_of(array_id)
+    if array is None:
+        return
+    states = {member: state_of(member) for member in array["members"]}
+    if not all(state.get("state") in TERMINAL for state in states.values()):
+        return
+    try:
+        os.close(os.open(ARRAYS / (array_id + ".done"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return
+    failed = [member for member, state in states.items() if state["state"] == "failed"]
+    cancelled = [member for member, state in states.items() if state["state"] == "cancelled"]
+    event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": array_id,
+             "state": "failed" if failed else "cancelled" if cancelled else "finished",
+             "name": array["name"], "backend": array["backend"], "array": True, "tasks": len(states),
+             "failed": failed, "cancelled": cancelled,
+             "compute_units": round(sum(state.get("compute_units", 0) for state in states.values()), 4)}
+    with open(EVENTS, "a") as stream:
+        stream.write(json.dumps(event) + "\n")
+    (ARRAYS / (array_id + ".state.json")).write_text(json.dumps(event) + "\n")
 
 
 def storage() -> dict:
@@ -179,7 +253,7 @@ class Colab:
                 self.log.write(f"[job] no runtime (attempt {attempt} of {ALLOCATE_ATTEMPTS}); asking again in {ALLOCATE_COOLDOWN} s\n".encode())
                 self.log.flush()
                 time.sleep(ALLOCATE_COOLDOWN)
-        raise RuntimeError(f"Colab refused to allocate a runtime {ALLOCATE_ATTEMPTS} times")
+        raise AllocationRefused(f"Colab refused to allocate a runtime {ALLOCATE_ATTEMPTS} times")
 
     def put(self, local: Path, suffix: str) -> None:
         if self.colab("upload", "--session", self.session, str(local), f"{self.root}{suffix}", timeout=900, attempts=3) != 0:
@@ -220,37 +294,78 @@ def sweep(options=None) -> None:
                                              "state": "leak-stopped", "session": session}) + "\n")
 
 
+def create_run(meta: dict, files: dict[str, Path]) -> None:
+    """Make the run's folder with its spec and the files it ships. The run keeps the bytes it executed."""
+    run = RUNS / meta["id"]
+    run.mkdir(parents=True)
+    for name, source in files.items():
+        shutil.copy2(source, run / name)
+    (run / "meta.json").touch(mode=0o600)                        # the environment may carry a token
+    (run / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
+    emit(meta, "submitted")
+
+
+def enqueue(meta: dict) -> None:
+    # Only the run id is on the queue's command line: the spec, with its environment, stays in the run folder.
+    group = "colab" if meta["backend"] == "colab" else "default"
+    task = pueue("add", "--print-task-id", "--group", group, "--label", "job:" + meta["id"], "--",
+                 shlex.join([sys.executable, str(HERE), "_run", meta["id"]])).strip()
+    (RUNS / meta["id"] / "pueue-task").write_text(task + "\n")
+
+
+def shipped(meta: dict, run: Path) -> dict[str, Path]:
+    """The files a run folder holds for its runtime: uploads and the patch."""
+    return {name: run / name for name in ["upload." + upload for upload in meta["uploads"]] + (["patch"] if meta.get("patch") else [])}
+
+
 def submit(options) -> None:
     command = options.command[1:] if options.command[:1] == ["--"] else options.command
     if not command:
         sys.exit("job submit: give the command after --")
-    if options.rev and not options.repo:
-        sys.exit("job submit: --rev needs --repo")
+    if (options.rev or options.patch) and not options.repo:
+        sys.exit("job submit: --rev and --patch need --repo")
     if bool(options.cache) != bool(options.cache_path) or (options.cache and not options.cache.replace("-", "").replace("_", "").replace(".", "").isalnum()):
         sys.exit("job submit: --cache KEY (letters, digits, - _ .) goes with at least one --cache-path")
-    uploads = [Path(path).resolve(strict=True) for path in options.upload]
+    if options.patch and options.cache_save:
+        sys.exit("job submit: a patched tree must not be saved as the cache; drop --cache-save")
+    if options.array is not None and not 1 <= options.array <= 64:
+        sys.exit("job submit: --array takes a number of tasks from 1 to 64")
+    files = {"upload." + path.name: path for path in (Path(path).resolve(strict=True) for path in options.upload)}
+    if options.patch:
+        files["patch"] = Path(options.patch).resolve(strict=True)
     environment = dict(pair.split("=", 1) if "=" in pair else sys.exit(f"job submit: --env wants KEY=VALUE, got {pair!r}") for pair in options.env)
     name = options.name or (Path(options.repo).stem if options.repo else Path(command[0]).stem)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + "".join(c if c.isalnum() or c in "-_." else "-" for c in name)
-    run = RUNS / run_id
-    run.mkdir(parents=True)
-    for path in uploads:
-        shutil.copy2(path, run / ("upload." + path.name))       # the run keeps the bytes it executed
     meta = {"id": run_id, "name": name, "backend": options.backend, "high_mem": options.high_mem,
             "repo": options.repo, "rev": options.rev, "setup": options.setup,
             "command": command[0] if len(command) == 1 else shlex.join(command),
-            "env": environment, "uploads": [path.name for path in uploads], "record": options.record,
+            "env": environment, "uploads": [path.name for path in map(Path, options.upload)], "record": options.record,
             "time_cap_minutes": options.time_cap, "bucket": storage().get("JOB_BUCKET"),
-            "cache": {"key": options.cache, "paths": options.cache_path, "save": options.cache_save} if options.cache else None}
-    (run / "meta.json").touch(mode=0o600)                        # the environment may carry a token
-    (run / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
-    emit(meta, "submitted")
-    # Only the run id is on the queue's command line: the spec, with its environment, stays in the run folder.
-    group = "colab" if options.backend == "colab" else "default"
-    task = pueue("add", "--print-task-id", "--group", group, "--label", "job:" + run_id, "--",
-                 shlex.join([sys.executable, str(HERE), "_run", run_id])).strip()
-    (run / "pueue-task").write_text(task + "\n")
+            "cache": {"key": options.cache, "paths": options.cache_path, "save": options.cache_save} if options.cache else None,
+            "patch": bool(options.patch), "retry": options.retry}
+    if options.array is None:
+        create_run(meta, files)
+        enqueue(meta)
+    else:
+        members = [dict(meta, id=f"{run_id}-t{task}", array={"id": run_id, "task": task, "tasks": options.array})
+                   for task in range(1, options.array + 1)]
+        ARRAYS.mkdir(exist_ok=True)       # the member list exists before any member can end
+        array_write({"id": run_id, "name": name, "backend": options.backend, "members": [member["id"] for member in members]})
+        for member in members:
+            create_run(member, files)
+        for member in members:
+            enqueue(member)
     print(run_id)
+
+
+def resubmit(meta: dict) -> str:
+    """Queue the same job once more after an infrastructure failure; returns the new run's id."""
+    again = dict(meta, id=meta["id"] + "-r1", retry_of=meta["id"])
+    create_run(again, shipped(meta, RUNS / meta["id"]))
+    if meta.get("array"):
+        array_replace(meta["array"]["id"], meta["id"], again["id"])
+    enqueue(again)
+    return again["id"]
 
 
 def run(options) -> None:
@@ -273,6 +388,8 @@ def run(options) -> None:
             backend.put(directory / "meta.json", ".spec.json")
             for name in meta["uploads"]:
                 backend.put(directory / ("upload." + name), ".upload." + name)
+            if meta.get("patch"):
+                backend.put(directory / "patch", ".patch")
             renewal = threading.Event()
             if meta.get("bucket"):
                 account = storage()["JOB_BUCKET_ACCOUNT"]
@@ -332,7 +449,9 @@ def run(options) -> None:
             code, state = 130, "cancelled"
         except subprocess.TimeoutExpired:
             code, more = 124, {"timed_out": True, "note": "stopped by the node: the runtime did not end at its time cap"}
-        except Exception as error:      # a failed create or upload: infrastructure, worth a retry
+        except AllocationRefused as error:      # infrastructure, but asking again at once would be hammering
+            more = {"infrastructure": True, "allocation_refused": True, "note": str(error)}
+        except Exception as error:      # a failed upload or token: infrastructure
             more = {"infrastructure": True, "note": str(error)}
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)       # nothing may interrupt the release of the runtime
@@ -341,6 +460,14 @@ def run(options) -> None:
             seconds = round(time.monotonic() - began, 1)
             if meta["backend"] == "colab":
                 more["compute_units"] = round(seconds / 3600 * CU_PER_HOUR[meta["high_mem"]], 4)
+            # One more try, and only when the job asked for it and the failure was not the command's:
+            # the runtime or a transfer was lost. Never after a refused allocation, never a second time.
+            if (meta.get("retry") and not meta.get("retry_of") and state == "failed"
+                    and more.get("infrastructure") and not more.get("allocation_refused")):
+                try:
+                    more["retried_as"] = resubmit(meta)
+                except Exception as error:
+                    more["note"] = more.get("note", "") + f"; resubmission failed: {error}"
             emit(meta, state, exit_code=code, seconds=seconds, **more)
             if meta["backend"] == "colab":
                 try:
@@ -350,30 +477,51 @@ def run(options) -> None:
     sys.exit(code)
 
 
-def cancel(options) -> None:
-    run = RUNS / options.id
+def cancel_run(run_id: str) -> None:
+    run = RUNS / run_id
     meta = json.loads((run / "meta.json").read_text())
-    if state_of(options.id).get("state") in TERMINAL:
-        sys.exit(f"{options.id} has already ended")
-    task = (run / "pueue-task").read_text().strip()
-    if "Running" in json.dumps(pueue_tasks().get(task, {}).get("status", "")):
+    task = (run / "pueue-task").read_text().strip() if (run / "pueue-task").exists() else None
+    if task and "Running" in json.dumps(pueue_tasks().get(task, {}).get("status", "")):
         # Ask first: on SIGTERM the run releases its runtime and writes the "cancelled" event itself.
         # A plain `pueue kill` is SIGKILL, which gives the run no chance to do either.
         pueue("kill", "--signal", "sigterm", task)
         for _ in range(60):
-            if state_of(options.id).get("state") in TERMINAL:
+            if state_of(run_id).get("state") in TERMINAL:
                 break
             time.sleep(2)
         else:
             pueue("kill", task, check=False)
             emit(meta, "cancelled", exit_code=None, note="the run did not stop when asked and was killed")
-        if meta["backend"] == "colab" and SESSION_PREFIX + options.id in colab_sessions():     # never trust, look
-            subprocess.run(["colab", "stop", "--session", SESSION_PREFIX + options.id], timeout=120)
-        print(f"{options.id}: {state_of(options.id).get('state')}")
+        if meta["backend"] == "colab" and SESSION_PREFIX + run_id in colab_sessions():     # never trust, look
+            subprocess.run(["colab", "stop", "--session", SESSION_PREFIX + run_id], timeout=120)
+        print(f"{run_id}: {state_of(run_id).get('state')}")
     else:
-        pueue("remove", task, check=False)
+        if task:
+            pueue("remove", task, check=False)
         emit(meta, "cancelled", exit_code=None, note="removed from the queue before it started")
-        print(f"{options.id}: removed from the queue")
+        print(f"{run_id}: removed from the queue")
+
+
+def cancel(options) -> None:
+    array = array_of(options.id)
+    live = [run_id for run_id in (array["members"] if array else [options.id]) if state_of(run_id).get("state") not in TERMINAL]
+    if not live:
+        sys.exit(f"{options.id} has already ended")
+    for run_id in reversed(live):       # queued members first, so none starts while a running one is stopped
+        cancel_run(run_id)
+
+
+def died(options) -> None:
+    """Called by pueue's callback for a run that ended without its last event: speak for it."""
+    run = RUNS / options.id
+    if run.is_dir() and state_of(options.id).get("state") not in TERMINAL:
+        meta = json.loads((run / "meta.json").read_text())
+        emit(meta, "failed", exit_code=int(options.exit_code) if options.exit_code.lstrip("-").isdigit() else None,
+             result=options.result, infrastructure=True, note="the run ended without reporting")
+    try:
+        sweep()
+    except Exception:
+        pass
 
 
 def cache(options) -> None:
@@ -417,6 +565,14 @@ def ls(options) -> None:
 
 
 def status(options) -> None:
+    array = array_of(options.id)
+    if array:
+        states = {member: state_of(member) for member in array["members"]}
+        print(json.dumps({"array": array, "state": json.loads((ARRAYS / (options.id + ".state.json")).read_text())
+                          if (ARRAYS / (options.id + ".state.json")).exists() else {"state": "running"},
+                          "members": {member: {key: state.get(key) for key in ("state", "exit_code", "seconds", "failed_stage", "note") if key in state}
+                                      for member, state in states.items()}}, indent=1))
+        return
     run = RUNS / options.id
     report = {"spec": json.loads((run / "meta.json").read_text()), "state": state_of(options.id), "out": str(run / "out")}
     report["spec"]["env"] = sorted(report["spec"].get("env", {}))       # names only: values may be secret
@@ -450,6 +606,8 @@ def main() -> None:
     s.add_argument("--upload", action="append", default=[], metavar="FILE")
     s.add_argument("--record", action="append", default=[], metavar="CMD")
     s.add_argument("--time-cap", type=float, metavar="MINUTES")
+    s.add_argument("--array", type=int, metavar="N"); s.add_argument("--patch", metavar="FILE")
+    s.add_argument("--retry", action="store_true")
     s.add_argument("--cache", metavar="KEY"); s.add_argument("--cache-path", action="append", default=[], metavar="PATH")
     s.add_argument("--cache-save", action="store_true")
     s.add_argument("--no-cache-save", action="store_true", help=argparse.SUPPRESS)      # the default now; accepted for old callers
@@ -462,6 +620,8 @@ def main() -> None:
     c = commands.add_parser("cache"); c.set_defaults(action=cache)
     c.add_argument("verb", choices=("ls", "rm")); c.add_argument("key", nargs="?")
     w = commands.add_parser("sweep"); w.set_defaults(action=sweep); w.add_argument("--unknown", action="store_true")
+    d = commands.add_parser("_died"); d.set_defaults(action=died)
+    d.add_argument("id"); d.add_argument("result"); d.add_argument("exit_code")
     r = commands.add_parser("_run"); r.set_defaults(action=run); r.add_argument("id")
     options = parser.parse_args()
     options.action(options)

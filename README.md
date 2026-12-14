@@ -14,7 +14,8 @@ computation runs elsewhere (Colab runtimes, GCE workers).
 
   ```
   job submit --repo URL --rev REV [--setup CMD] [--env K=V] [--high-mem]
-             [--time-cap MINUTES] [--cache KEY --cache-path PATH [--cache-save]] -- COMMAND
+             [--time-cap MINUTES] [--cache KEY --cache-path PATH [--cache-save]]
+             [--patch FILE] [--array N] [--retry] -- COMMAND
   job ls | status ID | log [-f] ID | cancel ID | watch | sweep | cache ls
   ```
 
@@ -26,7 +27,12 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   named paths from an archive kept between jobs (in the job bucket when one
   is configured, otherwise in `~/jobs/cache/`); only a job given
   `--cache-save` writes it back. `job cache ls` and `job cache rm KEY`
-  manage the archives. Every state
+  manage the archives. `--patch` applies a diff on top of the revision, to
+  run a tree that is not committed. `--array N` queues N runs told apart by
+  `$JOB_TASK` and writes one more event, under the array's id, when the last
+  one ends: the single verdict, with the members that failed. `--retry`
+  queues a job once more if the runtime or a transfer was lost, never when
+  the command itself failed. Every state
   change is one JSON line in `~/jobs/events.jsonl`, the single place a person
   or an agent watches. `job --help` has the details; `lib/job_runner.py` is
   the part that runs on the runtime. `modules/job.sh` installs it.

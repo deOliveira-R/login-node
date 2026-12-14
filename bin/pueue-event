@@ -18,24 +18,9 @@ except Exception:   # the event must be written even if the lookup fails
     label = ""
 jobs = Path(os.environ.get("JOBS_DIR", Path.home() / "jobs"))
 if label.startswith("job:"):
-    # A run queued by `job` writes its own events. Speak for it only if it died without a final one
-    # (killed outright, or the node went down), then let `job` stop the session it left behind.
-    run = jobs / "runs" / label[4:]
-    try:
-        last = json.loads((run / "state.json").read_text())
-    except (OSError, ValueError):
-        last = {}
-    if last.get("state") in ("finished", "failed", "cancelled") or not run.is_dir():
-        sys.exit(0)      # it reported, or it is a run of another jobs directory (JOBS_DIR), not ours to speak for
-    event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": label[4:], "state": "failed", "name": last.get("name", label[4:]),
-             "backend": last.get("backend", group), "log": str(run / "log"), "result": result,
-             "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None,
-             "infrastructure": True, "note": "the run ended without reporting"}
-    with open(jobs / "events.jsonl", "a") as stream:
-        stream.write(json.dumps(event) + "\n")
-    if run.is_dir():
-        (run / "state.json").write_text(json.dumps(event) + "\n")
-    subprocess.run(["job", "sweep"], timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # A run queued by `job` writes its own events. If it died without its last one (killed outright,
+    # or the node went down), `job` speaks for it, settles its array and stops the session it left.
+    subprocess.run(["job", "_died", label[4:], result, exit_code], timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sys.exit(0)
 event = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "id": f"pueue-{task_id}", "name": label or f"task-{task_id}",
          "backend": group, "state": "finished" if result == "Success" else "failed", "result": result,
