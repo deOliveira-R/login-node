@@ -14,17 +14,19 @@ computation runs elsewhere (Colab runtimes, GCE workers).
 
   ```
   job submit --repo URL --rev REV [--setup CMD] [--env K=V] [--high-mem]
-             [--time-cap MINUTES] [--cache KEY --cache-path PATH] -- COMMAND
-  job ls | status ID | log [-f] ID | cancel ID | watch | sweep
+             [--time-cap MINUTES] [--cache KEY --cache-path PATH [--cache-save]] -- COMMAND
+  job ls | status ID | log [-f] ID | cancel ID | watch | sweep | cache ls
   ```
 
   A job clones the repository at the revision, runs the setup command and
   then the command in the checkout. Files written under `$JOB_OUT` come back
   to `~/jobs/runs/ID/out/`; `result.json` beside it holds the exit code, the
   time of each stage, the machine (CPU model, cores, load average at start
-  and end) and the output of every `--record` command. `--cache` keeps the
-  named paths between jobs as one archive: in the job bucket when one is
-  configured, otherwise in `~/jobs/cache/`. Every state
+  and end) and the output of every `--record` command. `--cache` restores the
+  named paths from an archive kept between jobs (in the job bucket when one
+  is configured, otherwise in `~/jobs/cache/`); only a job given
+  `--cache-save` writes it back. `job cache ls` and `job cache rm KEY`
+  manage the archives. Every state
   change is one JSON line in `~/jobs/events.jsonl`, the single place a person
   or an agent watches. `job --help` has the details; `lib/job_runner.py` is
   the part that runs on the runtime. `modules/job.sh` installs it.

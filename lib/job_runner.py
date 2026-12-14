@@ -76,7 +76,7 @@ def archive_tool() -> str:
     return "pigz -1" if shutil.which("pigz") else "gzip -1"
 
 
-def bucket_transfer(root: Path, spec: dict, method: str, name: str, local: Path) -> int:
+def bucket_transfer(root: Path, spec: dict, method: str, name: str, local: Path, notes: dict | None = None) -> int:
     """GET or PUT one object of the job bucket with curl; returns the HTTP status (0: no answer).
     The token is a short-lived one for an account that reaches this bucket only. The node
     renews the file during a long job, so it is read at the moment of use, and it goes to
@@ -86,6 +86,8 @@ def bucket_transfer(root: Path, spec: dict, method: str, name: str, local: Path)
     header.write_text("Authorization: Bearer " + Path(f"{root}.token").read_text().strip() + "\n")
     url = f"https://storage.googleapis.com/{spec['bucket']}/{name}"
     transfer = ["--upload-file", str(local)] if method == "PUT" else ["--output", str(local)]
+    for key, value in (notes or {}).items():        # kept with the object: who wrote it, from which revision
+        transfer += ["--header", f"x-goog-meta-{key}: {value}"]
     done = subprocess.run(["curl", "--silent", "--show-error", "--retry", "3", "--header", f"@{header}",
                            "--write-out", "%{http_code}", *transfer, url], capture_output=True, text=True)
     header.unlink(missing_ok=True)
@@ -140,9 +142,14 @@ def main() -> None:
     source = work
     if spec.get("repo"):
         source = work / "src"
-        clone = 'git clone --quiet --filter=blob:none --no-checkout "$JOB_REPO" src && git -C src checkout --quiet --detach $JOB_REV'
+        # Every branch and tag is fetched, so a revision on any of them is found, by full or short hash.
+        # A commit on none of them is asked for by its full hash, which hosts such as GitHub answer.
+        checkout = ('{ git -C src checkout --quiet --detach $JOB_REV 2>/dev/null'
+                    ' || { git -C src fetch --quiet --filter=blob:none origin "$JOB_REV" && git -C src checkout --quiet --detach FETCH_HEAD; }; }')
+        clone = 'git clone --quiet --filter=blob:none --no-checkout "$JOB_REPO" src && ' + checkout
         if (source / ".git").exists():       # a restored checkout: move it to the revision, touching only what changed
-            clone = 'git -C src remote set-url origin "$JOB_REPO" && git -C src fetch --quiet --prune origin && git -C src checkout --quiet --detach ${JOB_REV:-origin/HEAD}'
+            clone = ('git -C src remote set-url origin "$JOB_REPO" && git -C src fetch --quiet --prune --tags origin && '
+                     + (checkout if spec.get("rev") else 'git -C src checkout --quiet --detach origin/HEAD'))
         environment.update(JOB_REPO=spec["repo"], JOB_REV=spec.get("rev") or "")
         stages.append(("clone", clone, work))
     if spec.get("setup"):
@@ -172,7 +179,8 @@ def main() -> None:
         if done.returncode == 0 and cache_object:
             result["stages"]["cache_save"] = {"exit_code": 0, "seconds": round(time.monotonic() - started, 1), "bytes": cache_file.stat().st_size}
             started = time.monotonic()
-            status = bucket_transfer(root, spec, "PUT", cache_object, cache_file)
+            status = bucket_transfer(root, spec, "PUT", cache_object, cache_file,
+                                     {"job": spec["id"], "rev": result.get("rev", "")})
             result["stages"]["cache_store"] = {"http_status": status, "seconds": round(time.monotonic() - started, 1)}
             print(f"[job] cache saved to the bucket: {cache_file.stat().st_size / 1e6:.0f} MB, HTTP {status}", flush=True)
         elif done.returncode == 0:

@@ -3,13 +3,15 @@
 
     job submit [--name N] [--repo URL [--rev REV]] [--setup CMD] [--env K=V]...
                [--upload FILE]... [--record CMD]... [--time-cap MINUTES]
-               [--cache KEY --cache-path PATH... [--no-cache-save]]
+               [--cache KEY --cache-path PATH... [--cache-save]]
                [--high-mem] [--backend colab|local] -- COMMAND...
     job ls                 the runs, oldest first, with their latest state
     job status ID          a run's spec, latest event and result, as JSON
     job log [-f] ID        print a run's log (-f: follow it while it runs)
     job cancel ID          stop a queued or running run and release its runtime
     job watch              one line per event, as it happens (never exits)
+    job cache ls           the caches: size, when written, by which run, at which revision
+    job cache rm KEY       delete a cache
     job sweep [--unknown]  stop Colab sessions whose run has ended (--unknown: also
                            sessions named job-* that no run here accounts for)
 
@@ -18,14 +20,18 @@ the checkout. Files the commands write under $JOB_OUT come back to
 ~/jobs/runs/ID/out/. `--upload` puts a file from the node beside the checkout;
 `--record` keeps a command's output (a tool version) with the result.
 
-`--cache KEY` keeps the named paths between jobs as one archive: restored
-before the clone, saved after the command. With a job bucket configured it is
-gs://BUCKET/cache/KEY.tar.gz and the runtime moves it itself; without one it
-is ~/jobs/cache/KEY.tar.gz on the node, moved through the Colab CLI (slow).
-Paths are relative to the work directory, where the checkout is `src`, or
-absolute. Cache the checkout together with its build directory (see
-lib/job_runner.py for why). `--no-cache-save` restores without saving, for a
-measurement that should not pay for the save or disturb the cache.
+`--cache KEY` restores the named paths from the cache of that name before the
+clone. A job only reads a cache unless it is given `--cache-save`, which
+writes the paths back after the command: so many jobs on different revisions
+can share one cache, and one chosen job (on the main branch, say) keeps it
+current. With a job bucket configured the cache is gs://BUCKET/cache/KEY.tar.gz
+and the runtime moves it itself; without one it is ~/jobs/cache/KEY.tar.gz on
+the node, moved through the Colab CLI (slow). Paths are relative to the work
+directory, where the checkout is `src`, or absolute. Cache the checkout
+together with its build directory (see lib/job_runner.py for why).
+
+`--rev` is a branch, a tag or a commit hash (short or full) on any branch or
+tag of the repository; a commit on none of them needs its full hash.
 
 The job bucket is named in ~/.config/login-node/job-storage.env (JOB_BUCKET,
 JOB_BUCKET_ACCOUNT; see gce/job-storage.sh). For each run the node mints a
@@ -235,7 +241,7 @@ def submit(options) -> None:
             "command": command[0] if len(command) == 1 else shlex.join(command),
             "env": environment, "uploads": [path.name for path in uploads], "record": options.record,
             "time_cap_minutes": options.time_cap, "bucket": storage().get("JOB_BUCKET"),
-            "cache": {"key": options.cache, "paths": options.cache_path, "save": not options.no_cache_save} if options.cache else None}
+            "cache": {"key": options.cache, "paths": options.cache_path, "save": options.cache_save} if options.cache else None}
     (run / "meta.json").touch(mode=0o600)                        # the environment may carry a token
     (run / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
     emit(meta, "submitted")
@@ -370,6 +376,30 @@ def cancel(options) -> None:
         print(f"{options.id}: removed from the queue")
 
 
+def cache(options) -> None:
+    bucket = storage().get("JOB_BUCKET")
+    if options.verb == "rm":
+        if not options.key:
+            sys.exit("job cache rm: which KEY?")
+        if bucket:
+            sys.exit(subprocess.run(["gcloud", "storage", "rm", f"gs://{bucket}/cache/{options.key}.tar.gz"]).returncode)
+        (CACHE / (options.key + ".tar.gz")).unlink()
+        return
+    rows = []
+    if bucket:
+        listed = subprocess.run(["gcloud", "storage", "objects", "list", f"gs://{bucket}/cache/*.tar.gz", "--format=json"],
+                                capture_output=True, text=True)
+        for item in json.loads(listed.stdout or "[]"):
+            notes = item.get("custom_fields") or item.get("metadata") or {}
+            rows.append((item["name"][len("cache/"):-len(".tar.gz")], int(item["size"]), str(item.get("update_time") or item.get("updated"))[:19],
+                         notes.get("job", ""), notes.get("rev", "")[:10]))
+    elif CACHE.is_dir():
+        for path in sorted(CACHE.glob("*.tar.gz")):
+            rows.append((path.name[:-len(".tar.gz")], path.stat().st_size, time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(path.stat().st_mtime)), "", ""))
+    for key, size, written, run_id, rev in rows:
+        print(f"{key:28} {size / 1e6:9.0f} MB  {written}  {run_id} {rev}")
+
+
 def latest_states() -> dict[str, dict]:
     states = {}
     if EVENTS.exists():
@@ -421,13 +451,16 @@ def main() -> None:
     s.add_argument("--record", action="append", default=[], metavar="CMD")
     s.add_argument("--time-cap", type=float, metavar="MINUTES")
     s.add_argument("--cache", metavar="KEY"); s.add_argument("--cache-path", action="append", default=[], metavar="PATH")
-    s.add_argument("--no-cache-save", action="store_true")
+    s.add_argument("--cache-save", action="store_true")
+    s.add_argument("--no-cache-save", action="store_true", help=argparse.SUPPRESS)      # the default now; accepted for old callers
     s.add_argument("command", nargs=argparse.REMAINDER)
     commands.add_parser("ls").set_defaults(action=ls)
     for name, action in (("status", status), ("cancel", cancel)):
         p = commands.add_parser(name); p.set_defaults(action=action); p.add_argument("id")
     l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("-f", "--follow", action="store_true"); l.add_argument("id")
     commands.add_parser("watch").set_defaults(action=watch)
+    c = commands.add_parser("cache"); c.set_defaults(action=cache)
+    c.add_argument("verb", choices=("ls", "rm")); c.add_argument("key", nargs="?")
     w = commands.add_parser("sweep"); w.set_defaults(action=sweep); w.add_argument("--unknown", action="store_true")
     r = commands.add_parser("_run"); r.set_defaults(action=run); r.add_argument("id")
     options = parser.parse_args()
