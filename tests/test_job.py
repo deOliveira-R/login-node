@@ -222,6 +222,35 @@ class Basics(JobCase):
             del self.env["JOB_OWNER"]
         self.assertEqual(self.wait(run_id)["state"], "cancelled")
 
+    def test_the_end_of_a_failed_run_is_shown_to_whoever_waits(self):
+        run_id = self.submit("--", "echo the-reason; exit 3")
+        waited = self.job("wait", run_id)
+        self.assertEqual((waited.returncode, json.loads(waited.stdout)["exit_code"]), (3, 3))     # stdout is the event and nothing else
+        self.assertIn("failed (exit 3)", waited.stderr)
+        self.assertIn("\nthe-reason\n", waited.stderr)
+        self.assertEqual(self.job("status", run_id, "--field", "exit_code").stdout, "3\n")
+        self.assertEqual(self.job("status", run_id, "--field", "state").stdout, "failed\n")
+        self.assertIn("it has:", self.job("status", run_id, "--field", "nonsense").stderr)
+        self.assertRegex(self.job("status", run_id, "--tasks").stdout, r"failed +exit=3 +\S+s +the-reason")
+        self.assertIn(run_id, self.job("list").stdout)
+
+    def test_the_credit_is_what_was_read_less_what_was_spent(self):
+        self.assertIn("not known", self.job("credit").stdout)
+        later = time.strftime("%Y-%m-%d", time.localtime(time.time() + 10 * 86400))
+        self.assertIn("about $100 of credit left", self.job("credit", "set", "100", "--until", later).stdout)
+        self.assertIn("use it freely", self.job("credit").stdout)
+        kept = self.jobs / "credit.json"
+        known = json.loads(kept.read_text())
+        kept.write_text(json.dumps(dict(known, read=known["read"] - 36000, hourly=1)))
+        self.assertIn("about $90 ", self.job("credit").stdout)
+        self.assertIn("scarce", self.job("credit", "set", "40").stdout)                      # no date: it does not expire
+        self.assertIn("expired", self.job("credit", "set", "40", "--until", "2020-01-01").stdout)
+        kept.unlink()
+        shown = self.job("where")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertRegex(shown.stdout, r"colab  \d of 3 slots busy")
+        self.assertEqual(json.loads(self.job("where", "--json").stdout)["colab"]["slots"], 3)
+
     def test_peek_shows_what_a_running_job_has_written(self):
         run_id = self.submit("--", "mkdir $JOB_OUT/sub; seq 1 100 > $JOB_OUT/sub/progress.txt; sleep 300")
         try:
@@ -531,6 +560,51 @@ class ColabBackend(JobCase):
         self.assertIn("1.76 CU/h", next(line for line in self.job("machines").stdout.splitlines() if line.split()[:1] == ["t4-highmem"]))
         (self.colab / "rate").unlink()
 
+    def test_any_goes_to_colab_when_compute_engine_is_not_to_be_had(self):
+        done = self.job("submit", "--backend", "any", "--", "true")
+        self.assertEqual((done.returncode, len(done.stdout.split())), (0, 1), done.stderr)      # the id alone on stdout
+        self.assertIn("on Colab (cpu-highmem)", done.stderr)
+        self.assertEqual(self.wait(done.stdout.strip())["machine"], "cpu-highmem")
+        self.assertNotEqual(self.job("submit", "--backend", "any", "--machine", "t4", "--", "true").returncode, 0)
+
+    def test_a_packed_task_says_what_it_used(self):
+        done = self.job("submit", "--backend", "colab", "--array", "2", "--pack", "2", "--",
+                        "[ $JOB_TASK = 1 ] || python3 -c 'b = bytearray(200 << 20); x = sum(range(40000000))'")
+        array_id = done.stdout.strip()
+        self.job("wait", array_id)
+        idle, busy = json.loads(self.job("status", array_id, "--tasks", "--json").stdout)
+        self.assertLess(idle["cpu_seconds"], 0.3)
+        self.assertGreater(busy["cpu_seconds"], 0.3)
+        self.assertGreater(busy["peak_process_mb"], 190)
+        self.assertEqual((idle["exit_code"], busy["exit_code"]), (0, 0))
+
+    def test_fetching_from_a_running_job_brings_whole_files(self):
+        done = self.job("submit", "--backend", "colab", "--array", "2", "--pack", "2", "--",
+                        "seq 100000 > $JOB_OUT/big.txt; [ $JOB_TASK = 1 ] || sleep 45")
+        array_id = done.stdout.strip()
+        for _ in range(60):
+            if self.job("status", array_id, "--tasks").stdout.split("\n")[0].split()[1:2] == ["finished"]:
+                break
+            time.sleep(1)
+        tasks = [line.split() for line in self.job("status", array_id, "--tasks").stdout.splitlines()]
+        self.assertEqual([task[:2] for task in tasks], [[array_id + "-t1", "finished"], [array_id + "-t2", "started"]])
+        for _ in range(30):     # the runner lists its files every 20 s
+            pulled = self.job("_pull", array_id + "-t1")
+            if "\t" in pulled.stdout and (Path(pulled.stdout.split("\t")[0]) / "big.txt").exists():
+                break
+            time.sleep(1)
+        source, place = pulled.stdout.strip().split("\t")
+        self.assertEqual(place, f"{array_id}-p1/out/t1/")
+        self.assertEqual((Path(source) / "big.txt").read_text().splitlines()[-1], "100000")
+        self.assertIn("still running", pulled.stderr)
+        self.assertFalse((Path(source).parent / "t2").exists())
+        self.assertIn("only the end of", self.job("peek", array_id + "-p1", "t1/big.txt").stderr)
+        self.job("wait", array_id)
+        ended = self.job("_pull", array_id + "-t2").stdout.strip()
+        self.assertEqual(ended, f"{self.folder(array_id + '-p1')}/out/t2/\t{array_id}-p1/out/t2/")
+        self.assertFalse((self.folder(array_id + "-p1") / "live").exists())
+        self.assertNotEqual(self.job("_pull", array_id + "-t9").returncode, 0)
+
     def test_a_full_account_is_waited_for_and_not_counted_as_refusals(self):
         (self.colab / "job-another-run").mkdir()
         (self.colab / "refuse").write_text("crowded\ncrowded\ncrowded\n")       # as many as the refusals of the other kind that fail a run
@@ -669,6 +743,25 @@ class Client(unittest.TestCase):
         subprocess.run(["git", "-C", str(fresh), "apply"], input=patch, check=True)
         self.assertEqual((fresh / "tracked.txt").read_text(), "uncommitted\n")
         self.assertEqual((fresh / "untracked.txt").read_text(), "untracked\n")
+
+    def test_a_profile_stands_for_its_options(self):
+        folder = self.root / "profiled" / "deep"
+        folder.mkdir(parents=True)
+        (folder.parent / ".job-profiles").write_text("# ours\n[gate]\n--backend gce --retry   # spot\n--setup 'uv venv && echo \"a b\"'\n--time-cap 60\n\n[other]\n--high-mem\n")
+        before = os.getcwd()
+        os.chdir(folder)
+        try:
+            expanded = self.client.with_profiles(["--name", "x", "--profile", "gate", "--time-cap", "90"])
+            self.assertEqual(expanded, ["--name", "x", "--backend", "gce", "--retry", "--setup", 'uv venv && echo "a b"', "--time-cap", "60", "--time-cap", "90"])
+            self.assertEqual(self.client.with_profiles(["--profile=other"]), ["--high-mem"])
+            with self.assertRaises(SystemExit) as missing:
+                self.client.with_profiles(["--profile", "absent"])
+            self.assertIn("it has: gate other", str(missing.exception))
+            (folder / ".job-profiles").write_text("[bad]\n--retry -- rm\n")
+            with self.assertRaises(SystemExit):
+                self.client.with_profiles(["--profile", "bad"])
+        finally:
+            os.chdir(before)
 
     def test_untracked_links_to_outside_the_tree_stay_behind(self):
         work = self.root / "linked"

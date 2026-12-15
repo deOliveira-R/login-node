@@ -105,9 +105,10 @@ def show(line: str) -> None:
     print(line, end="", flush=True)
 
 
-def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: float | None, strict: bool = False, say=show) -> tuple[int, bool]:
+def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: float | None, strict: bool = False, say=show, used: dict | None = None) -> tuple[int, bool]:
     """Run a shell command (or a program with its arguments), passing its output on line by line.
-    Returns its exit code and whether the time cap stopped it."""
+    Returns its exit code and whether the time cap stopped it; `used` is told the CPU time of the command
+    and its children, and the memory of the largest one of those processes."""
     words = command if isinstance(command, list) else ["bash", *(["-e", "-o", "pipefail"] if strict else []), "-c", command]
     process = subprocess.Popen(words, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -130,7 +131,10 @@ def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: floa
         timer.start()
     for line in process.stdout:
         say(line)
-    code = process.wait()
+    _, status, usage = os.wait4(process.pid, 0)
+    code = process.returncode = os.waitstatus_to_exitcode(status)
+    if used is not None:
+        used.update(cpu_seconds=round(usage.ru_utime + usage.ru_stime, 1), peak_process_mb=usage.ru_maxrss // 1024)
     if timer:
         timer.cancel()
     return (TIMED_OUT if timed_out.is_set() else code), timed_out.is_set()
@@ -145,7 +149,7 @@ def shell_pack(spec: dict, command: list[str] | str, cwd: Path, environment: dic
     def one(task: int) -> None:
         folder = out / f"t{task}"
         folder.mkdir(exist_ok=True)
-        started = time.monotonic()
+        started, used = time.monotonic(), {}
         with open(folder / "log", "w") as log:
             def say(line: str) -> None:
                 log.write(line)
@@ -153,11 +157,11 @@ def shell_pack(spec: dict, command: list[str] | str, cwd: Path, environment: dic
                 lines.put(f"[t{task}] {line}")
             try:
                 code, timed_out = shell(command, cwd, dict(environment, JOB_TASK=str(task), JOB_TASKS=str(pack["of"]), JOB_ARRAY=pack["array"],
-                                                             JOB_OUT=str(folder)), deadline, say=say)
+                                                             JOB_OUT=str(folder)), deadline, say=say, used=used)
             except Exception as error:
                 code, timed_out = 1, False
                 say(f"[job] task {task} could not be run: {error}\n")
-        ended[task] = {"exit_code": code, "timed_out": timed_out, "seconds": round(time.monotonic() - started, 1)}
+        ended[task] = {"exit_code": code, "timed_out": timed_out, "seconds": round(time.monotonic() - started, 1), **used}
         Path(out / "tasks.json").write_text(json.dumps(dict(sorted(ended.items())), indent=1) + "\n")      # as tasks end, for `job peek`
         lines.put(f"[job] task {task}: exit {code} after {ended[task]['seconds']} s\n")
 
@@ -355,6 +359,8 @@ def main() -> None:
         print(f"[job] exit {code}" + (f" (time cap of {spec['time_cap_minutes']} min reached)" if timed_out else "")
               + (f" in stage {failed_stage}" if failed_stage else ""), flush=True)
 
+    found = result["machine"]
+    print(f"[job] machine: {found['cpu_model']}, {found['cores']} CPUs, {found['physical_cores'] or '?'} cores, {(found['memory_mb'] or 0) // 1024} GB", flush=True)
     wanted = spec.get("require_cpu")
     if wanted and not re.search(wanted, result["machine"]["cpu_model"], re.IGNORECASE):
         print(f"[job] this machine's CPU is {result['machine']['cpu_model']!r}, not {wanted!r}: nothing was run", flush=True)

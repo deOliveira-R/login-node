@@ -58,6 +58,15 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     after it, spot unless `--on-demand`. `job machines` lists what can be
     asked for, with the list price of each machine type an hour; a run on
     Compute Engine says in its final event what it cost (`dollars`).
+  - `job where` says in one screen which backend to use now: free slots and
+    CPUs, who is in line, the price, the credit left (an estimate: Google tells
+    no program the balance, so `job credit set` takes what the console shows).
+    `job submit` says on stderr a job's place in line and the most it can cost,
+    and `--backend any` lets it choose.
+  - `.job-profiles` in a repository names sets of options
+    (`job submit --profile gate -- ...`), so nobody pastes them.
+  - `job status ID --tasks` is a line per task, `job status ID --field NAME` one
+    fact; `job fetch ID-tN` brings one task while the rest still run.
   - A run has an owner (`--owner`, or `$JOB_OWNER`); `job ls --mine` lists
     one's own and `job cancel` refuses another's without `--force`.
 

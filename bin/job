@@ -7,12 +7,20 @@
                [--data NAME:PATH]... [--data-save NAME:PATH]...
                [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
                [--array N [--pack K]] [--retry]
-               [--backend colab|gce|local] [--machine NAME] [--on-demand] [--disk GB]
+               [--backend colab|gce|any|local] [--machine NAME] [--on-demand] [--disk GB]
                (-- COMMAND... | --script FILE [-- ARGUMENTS...])
+               (as options of one job; a workstation's `job` also has --profile)
     job ls [--mine | --owner WHO]
                            the runs, oldest first, with their latest state
     job status ID          a run's spec, latest event and result, as JSON; for an
                            array, its members and their states
+    job status ID --tasks [--json]
+                           a line per task: state, exit code, seconds, CPU seconds
+                           and the last line it printed, also for a pack still
+                           running (--json: also the memory of its largest process)
+    job status ID --field NAME
+                           one fact alone: state, exit_code, seconds, dollars,
+                           cpu_model (known as soon as the job runs), ...
     job log [-f] ID        print a run's log (-f: follow it while it runs)
     job peek ID [PATH] [-n LINES]
                            while a run is going: the files it has written under
@@ -20,14 +28,22 @@
     job cancel [--force] ID
                            stop a queued or running run (or every member of an
                            array) and release its runtime
-    job wait ID [--timeout MINUTES]
+    job wait ID [--timeout MINUTES] [-n LINES]
                            block until the run (or array) has ended; exit with
-                           its exit code (1 for a failed or cancelled array)
+                           its exit code (1 for a failed or cancelled array).
+                           stdout: the last event, as JSON; stderr: the verdict in
+                           a line and, after a failure, the end of the log
     job watch              one line per event, as it happens (never exits)
     job usage              Colab's compute-unit balance, and what runs have used
     job report [--day YYYY-MM-DD] [--save] [--mail]
                            a day's runs per owner (yesterday's by default): how
                            they ended, what they used, what was lost or refused
+    job where [--json]     which backend to use now: slots and CPUs free, who is in
+                           line, what it costs, the credit left
+    job credit [set DOLLARS [--until DATE] [--hourly DOLLARS]]
+                           the dollar credit left, estimated from what a person
+                           last read in Google's console; --hourly is what the
+                           node itself costs
     job machines [--all]   what --machine can be on each backend, the quota left,
                            what a Compute Engine machine costs an hour, and what
                            runs have found those machines to be
@@ -43,7 +59,8 @@
 
 A job is: clone REPO at REV (optional), run the setup commands, run COMMAND in
 the checkout. Files the commands write under $JOB_OUT come back to
-~/jobs/runs/ID/out/. `--upload` puts a file from the node beside the checkout;
+~/jobs/runs/ID/out/. `--upload` puts a file (given to a workstation's `job`: a
+file there; given on the node: one of the node's) beside the checkout;
 `--record` keeps a command's output (a tool version) with the result.
 
 `--script FILE` runs a file in place of COMMAND, with what follows `--` as its
@@ -144,6 +161,11 @@ peak of memory in use and of load. The last event repeats the main ones.
          `job peek` shows files as of that checkpoint. Google deletes a
          machine by itself after its time cap plus an allowance, or after
          12 hours (JOB_GCE_MAX_HOURS) when the job has no cap.
+  any    For a CPU job that does not mind: Colab (cpu-highmem) if it can start
+         there at once, else Compute Engine (c3-standard-8) while there is credit
+         that would expire anyway, else the line for Colab. --machine names the
+         machine of the backend it belongs to. Decided at submission, and said
+         on stderr. Keep to what both have: bring your own Python with uv.
   local  The node itself: for small things and for testing.
 
 `job machines` lists both, with the CPU quota left for Compute Engine.
@@ -202,6 +224,7 @@ ALLOCATE_COOLDOWN = int(os.environ.get("JOB_ALLOCATE_COOLDOWN", 60))     # secon
 ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then the run fails as an infrastructure failure
 CROWDED_RECHECK = int(os.environ.get("JOB_CROWDED_RECHECK", 600))        # seconds before asking again while our own sessions fill the account
 # After `colab exec` has lost its connection, in seconds:
+COLAB_SLOTS = int(os.environ.get("JOB_COLAB_SLOTS", 3))                  # sessions Colab lets this account have at once (measured 2026-12-14)
 EXEC_ATTEMPTS = 3                                                        # times the runner is sent, when it had not begun
 LOST_GRACE = float(os.environ.get("JOB_LOST_GRACE", 30))                 # an exec that said so and has not ended by then hangs
 START_GRACE = float(os.environ.get("JOB_START_GRACE", 120))              # no sign of life by then: the runner never began
@@ -429,6 +452,13 @@ class Local:
             shutil.copy2(source, local)
         return source.is_file()
 
+    @staticmethod
+    def pull(run_id: str, part: str, live: Path) -> str:
+        source = RUNS / run_id / "root" / "out" / part
+        if source.is_dir():
+            shutil.copytree(source, live / part, dirs_exist_ok=True)
+        return "files as they are now"
+
 
 class Colab:
     """One Colab session per run, named after it, stopped when the run ends however it ends."""
@@ -619,6 +649,23 @@ class Colab:
         """Copy one file from the runtime of a running job. Files travel beside the kernel, so the job is not disturbed."""
         return subprocess.run(["colab", "download", "--session", SESSION_PREFIX + run_id, COLAB_ROOT + path, str(local)],
                               timeout=300, capture_output=True, stdin=subprocess.DEVNULL).returncode == 0 and local.exists()
+
+    @staticmethod
+    def pull(run_id: str, part: str, live: Path) -> str:
+        """Every file the runner last listed, one by one: the kernel is busy with the job and cannot pack them."""
+        listing = live.parent / "peek"
+        if not Colab.peek(run_id, ".files", listing):
+            return "no list of files yet"
+        files = [line.split(None, 2)[2] for line in listing.read_text().splitlines() if len(line.split(None, 2)) == 3]
+        listing.unlink()
+        files = [name for name in files if name.startswith(part) and ".." not in Path(name).parts and not name.startswith("/")]
+        if len(files) > 300:
+            sys.exit(f"job fetch: {run_id} is running and has written {len(files)} files, too many to bring one by one; name one task (ID-tN), or wait")
+        missed = 0
+        for name in files:
+            (live / name).parent.mkdir(parents=True, exist_ok=True)
+            missed += not Colab.peek(run_id, "/out/" + name, live / name)
+        return f"files as they are now; a file being written may be cut" + (f"; {missed} could not be read" if missed else "")
 
 # Compute Engine: the node speaks to Google's services as its own account.
 
@@ -938,6 +985,18 @@ class Gce:
         finally:
             archive.unlink(missing_ok=True)
 
+    @staticmethod
+    def pull(run_id: str, part: str, live: Path) -> str:
+        bucket = json.loads((RUNS / run_id / "meta.json").read_text())["bucket"]
+        archive = live.parent / "pull.tar.gz"
+        try:
+            if bucket_get(bucket, f"runs/{run_id}/out.tar.gz", archive):
+                with tarfile.open(archive) as packed:
+                    packed.extractall(live, filter="data")
+        finally:
+            archive.unlink(missing_ok=True)
+        return "files as of its last checkpoint, some minutes ago at most"
+
 
 BACKENDS = {"colab": Colab, "local": Local, "gce": Gce}
 
@@ -1047,6 +1106,39 @@ def named_paths(pairs: list[str], option: str) -> list[dict]:
     return found
 
 
+def choose_backend(options, runs: int) -> str:
+    """--backend any: the job does not mind where it runs. Colab if it can start there at once; else Compute Engine,
+    while there is credit that expires anyway and CPUs are free; else the line for Colab. --machine is for the
+    backend it belongs to; the other one uses its 8-CPU machine. Returns why, for whoever submitted."""
+    colab, gce = "cpu-highmem", "c3-standard-8"
+    if options.machine and colab_flags(options.machine) is not None:
+        colab = options.machine
+        if not colab.startswith("cpu"):
+            sys.exit("job submit: --backend any is for CPU jobs; Compute Engine has no GPU or TPU here")
+    elif options.machine:
+        gce = options.machine
+    started, waiting = queue_of("colab")
+    free, why, known = 0 if waiting else max(0, COLAB_SLOTS - len(started)), "", credit()
+    if free < runs and storage().get("JOB_BUCKET_ACCOUNT") and known and known["plenty"]:
+        shape, cpus = prices().get("shapes", {}).get(gce), gce_free()[0]
+        if shape and cpus >= shape[0]:
+            options.backend, options.machine, options.high_mem = "gce", gce, False
+            return f"on Compute Engine ({gce}): Colab has {free} free slots for {runs} runs, {cpus} CPUs are free there"
+        why = f"; Compute Engine has only {cpus} CPUs free"
+    options.backend, options.machine, options.high_mem, options.on_demand, options.disk = "colab", colab, colab.endswith("-highmem"), False, None
+    return f"on Colab ({colab}): {free} free slots for {runs} runs" + ("" if free >= runs else why or "; Compute Engine credit is scarce or not known")
+
+
+def most_it_costs(meta: dict, runs: int) -> str | None:
+    """The bound on a Compute Engine job's price: every run at its time cap."""
+    hourly = dollars_an_hour(meta["machine"], meta["spot"], meta.get("disk_gb") or 50)
+    if not hourly:
+        return None
+    hours = (meta["time_cap_minutes"] + GUARD_MINUTES + GCE_BOOT_MINUTES) / 60 if meta.get("time_cap_minutes") else GCE_MAX_HOURS
+    return (f"{meta['machine']} {'spot' if meta['spot'] else 'on demand'}: ${hourly:.2f} an hour" + (f" x {runs} runs" if runs > 1 else "")
+            + f", at most ${hourly * hours * runs:.2f}" + ("" if meta.get("time_cap_minutes") else f" (no --time-cap: {GCE_MAX_HOURS:g} h)"))
+
+
 def submit(options) -> None:
     command = options.command[1:] if options.command[:1] == ["--"] else options.command
     if not command and not options.script:
@@ -1075,6 +1167,9 @@ def submit(options) -> None:
             re.compile(options.require_cpu)
         except re.error as error:
             sys.exit(f"job submit: --require-cpu is not a pattern: {error}")
+    chosen = None
+    if options.backend == "any":
+        chosen = choose_backend(options, len(packs))
     machine = options.machine or ("cpu-highmem" if options.high_mem and options.backend == "colab" else DEFAULT_MACHINE[options.backend])
     if options.backend == "colab" and colab_flags(machine) is None:
         sys.exit(f"job submit: Colab has no machine {machine!r}; see `job machines`")
@@ -1131,7 +1226,19 @@ def submit(options) -> None:
         create_run(member, files)
     for member in members:
         enqueue(member)
-    print(run_id)
+    print(run_id, flush=True)
+    if options.backend != "local":
+        try:        # on stderr: the id stays alone on stdout
+            if chosen:
+                print("job: " + chosen, file=sys.stderr)
+            cost = most_it_costs(members[0], len(members)) if options.backend == "gce" else None
+            if cost:
+                print("job: " + cost, file=sys.stderr)
+            line = place_in_line(members[0]["id"], options.backend)
+            if line:
+                print("job: " + line.format(run_id), file=sys.stderr)
+        except Exception:
+            pass    # a hint never fails a submission
     if options.backend == "colab":
         try:        # the balance the last run saw; asking Colab here would slow every submit
             warning = low_balance(json.loads((JOBS / "balance.json").read_text())["balance"])
@@ -1212,7 +1319,7 @@ def run(options) -> None:
                 more.update({key: result[key] for key in ("failed_stage", "timed_out") if result.get(key)})
                 machine, command = result.get("machine", {}), result.get("stages", {}).get("command", {})
                 more.update({key: value for key, value in (("cpu_model", machine.get("cpu_model")), ("gpus", machine.get("gpus")),
-                                                           ("cores_used", command.get("cores_used")),
+                                                           ("cores_used", command.get("cores_used")), ("cpu_seconds", command.get("cpu_seconds")),
                                                            ("peak_memory_mb", (result.get("peak") or {}).get("memory_used_mb"))) if value})
                 for cache in kept:
                     parts = result.get("caches", {}).get(cache["key"], {}).get("save", {}).get("parts")
@@ -1278,6 +1385,7 @@ def run(options) -> None:
                         more["dollars"] = round(seconds / 3600 * hourly, 4)
                 except Exception:
                     pass
+            shutil.rmtree(directory / "live", ignore_errors=True)       # what a fetch brought while it ran
             try:
                 machine_seen(meta, directory)
             except Exception:
@@ -1482,9 +1590,198 @@ def peek(options) -> None:
             return
     with open(local, "rb") as stream:
         stream.seek(max(local.stat().st_size - 200 * 1024, 0))
-        sys.stdout.write("\n".join(stream.read().decode(errors="replace").splitlines()[-lines:]) + "\n")
+        text = stream.read().decode(errors="replace").splitlines()
+        sys.stdout.write("\n".join(text[-lines:]) + "\n")
+        sys.stdout.flush()
+        if local.stat().st_size > 200 * 1024 or len(text) > lines:
+            print(f"job peek: only the end of {options.path} ({local.stat().st_size} bytes); `job fetch {options.id}` brings whole files, also while it runs", file=sys.stderr)
     if local == run / "peek":
         local.unlink()
+
+
+def pull(options) -> None:
+    """For `job fetch` on a workstation: where each thing it should copy lies on this node and where it goes there, a
+    line each. What a run that is still going has written so far is first brought here from its runtime."""
+    name, task = options.id, None
+    if not array_of(name) and not (RUNS / name).is_dir():        # ID-tN, a task inside a pack
+        name, _, task = name.rpartition("-t")
+        array = array_of(name) if task.isdigit() else None
+        member = array_tasks(array).get(options.id, {}).get("run") if array and array.get("pack") else None
+        if not member:
+            sys.exit(f"job fetch: the node has no run, array or task {options.id}")
+        members = [member]
+    else:
+        members = array_of(name)["members"] if array_of(name) else [name]
+    part = f"t{task}/" if task else ""
+    found = 0
+    for member in members:
+        run, state = RUNS / member, state_of(member).get("state")
+        if state in TERMINAL:
+            source = run / "out" / part if part else run
+            if source.is_dir():
+                print(f"{source}/\t{member}/" + (f"out/{part}" if part else ""))
+                found += 1
+            continue
+        if state != "started":
+            print(f"job fetch: {member} has not started", file=sys.stderr)
+            continue
+        live = run / "live"
+        shutil.rmtree(live, ignore_errors=True)
+        live.mkdir()
+        meta = json.loads((run / "meta.json").read_text())
+        note = BACKENDS[meta["backend"]].pull(member, part, live)
+        if (live / part).is_dir() and any((live / part).iterdir()):
+            print(f"job fetch: {member} is still running: {note}", file=sys.stderr)
+            print(f"{live / part}/\t{member}/out/{part}")
+            found += 1
+        else:
+            print(f"job fetch: {member} is running and has written nothing{' for this task' if part else ''} that can be fetched yet", file=sys.stderr)
+    if not found:
+        sys.exit(1)
+
+
+def gce_free() -> tuple[int, dict, dict]:
+    """CPUs the project may still use now, and what is left of every quota in the region and in all regions."""
+    def left(path: str) -> dict:
+        status, body = cloud("GET", f"https://compute.googleapis.com/compute/v1/projects/{project()}{path}?fields=quotas")
+        return {quota["metric"]: quota["limit"] - quota["usage"] for quota in json.loads(body).get("quotas", [])} if status == 200 else {}
+    regional, everywhere = left("/regions/" + gce_zones()[0].rsplit("-", 1)[0]), left("")
+    return int(min(regional.get("CPUS", 0), everywhere.get("CPUS_ALL_REGIONS", regional.get("CPUS", 0)))), regional, everywhere
+
+
+def queue_of(group: str) -> tuple[list[dict], list[dict]]:
+    """The group's tasks that have been started and those that wait, in the order they will start: run id, minutes since."""
+    started, waiting = [], []
+    for number, task in sorted(pueue_tasks().items(), key=lambda pair: int(pair[0])):
+        status = task["status"]
+        state, detail = (status, {}) if isinstance(status, str) else next(iter(status.items()))
+        if task["group"] != group or state not in ("Running", "Queued", "Stashed", "Paused"):
+            continue
+        (started if state in ("Running", "Paused") else waiting).append({"id": (task.get("label") or "").removeprefix("job:") or f"task {number}"})
+    return started, waiting
+
+
+def credit() -> dict | None:
+    """What is left of the dollar credit, estimated: Google tells no program the balance. It starts from what a
+    person read in the console (`job credit set`), less what runs have cost since and what the node itself costs."""
+    try:
+        known = json.loads((JOBS / "credit.json").read_text())
+    except (OSError, ValueError):
+        return None
+    spent = known.get("hourly", 0) * (time.time() - known["read"]) / 3600
+    if EVENTS.exists():
+        for line in EVENTS.read_text().splitlines():
+            event = json.loads(line)
+            if event.get("dollars") and not event.get("array") and time.mktime(time.strptime(event["time"][:19], "%Y-%m-%dT%H:%M:%S")) > known["read"]:
+                spent += event["dollars"]
+    days = None
+    if known.get("until"):
+        days = (time.mktime(time.strptime(known["until"], "%Y-%m-%d")) - time.time()) / 86400
+    left = known["left"] - spent
+    # Money that expires before it can be spent is not worth saving; money that does not is.
+    return {"left": round(left, 2), "until": known.get("until"), "days": days, "read": known["read"], "expired": days is not None and days <= 0,
+            "plenty": days is not None and days > 0 and left > 10}
+
+
+def credit_line(known: dict | None) -> str:
+    if known is None:
+        return "credit not known (`job credit set DOLLARS`, read in the console)"
+    if known["expired"]:
+        return f"the credit known here expired on {known['until']}: ask before spending (`job credit set` when it is known again)"
+    return (f"about ${known['left']:.0f} of credit left" + (f", {known['days']:.0f} days until it expires ({known['until']}): use it freely" if known["plenty"]
+            else f" until {known['until']}" if known["until"] else "") + ("" if known["plenty"] else ": scarce, prefer Colab"))
+
+
+def credit_command(options) -> None:
+    if options.verb == "set":
+        if options.dollars is None:
+            sys.exit("job credit set: how many dollars are left?")
+        if options.until:
+            try:
+                time.strptime(options.until, "%Y-%m-%d")
+            except ValueError:
+                sys.exit("job credit set: --until wants YYYY-MM-DD")
+        JOBS.mkdir(exist_ok=True)
+        (JOBS / "credit.json").write_text(json.dumps({"left": options.dollars, "read": time.time(), "until": options.until, "hourly": options.hourly}) + "\n")
+    print(credit_line(credit()))
+
+
+def where(options) -> None:
+    """One screen to choose a backend by: what is free now, who is in line, what it costs."""
+    def doing(run_id: str) -> str:
+        state = state_of(run_id)
+        try:
+            meta = json.loads((RUNS / run_id / "meta.json").read_text())
+        except (OSError, ValueError):
+            return run_id
+        since = f", {(time.time() - (RUNS / run_id / 'pid').stat().st_mtime) / 60:.0f} min" if (RUNS / run_id / "pid").exists() else ""
+        cap = f" of at most {meta['time_cap_minutes']:g}" if meta.get("time_cap_minutes") else ", no cap"
+        return f"{run_id} ({state.get('owner') or 'no owner'}, {machine_of(meta)}{since}{cap})"
+
+    facts: dict = {}
+    for group in ("colab", "gce"):
+        started, waiting = queue_of(group)
+        facts[group] = {"started": [task["id"] for task in started], "waiting": [task["id"] for task in waiting]}
+    facts["colab"].update(slots=COLAB_SLOTS, free=max(0, COLAB_SLOTS - len(facts["colab"]["started"])) if not facts["colab"]["waiting"] else 0)
+    try:
+        facts["colab"]["balance"] = json.loads((JOBS / "balance.json").read_text())["balance"]
+    except (OSError, ValueError, KeyError):
+        pass
+    configured = bool(storage().get("JOB_BUCKET_ACCOUNT"))
+    if configured:
+        free, regional, _ = gce_free()
+        facts["gce"].update(cpus_free=free, c3_free=int(min(free, regional.get("C3_CPUS", free))), credit=credit())
+    if options.json:
+        print(json.dumps(facts, indent=1))
+        return
+    colab, gce = facts["colab"], facts["gce"]
+    print(f"colab  {min(len(colab['started']), COLAB_SLOTS)} of {COLAB_SLOTS} slots busy, {len(colab['waiting']) + max(0, len(colab['started']) - COLAB_SLOTS)} in line"
+          + (f"; {colab['balance']:g} compute units left" if "balance" in colab else ""))
+    for run_id in colab["started"]:
+        print("         " + doing(run_id))
+    if not configured:
+        print("gce    not configured on this node")
+        return
+    print(f"gce    {len(gce['started'])} running, {len(gce['waiting'])} in line; {gce['cpus_free']} CPUs free ({gce['c3_free']} of them c3); {credit_line(gce['credit'])}")
+    for run_id in gce["started"]:
+        print("         " + doing(run_id))
+    prices_now = [f"{name} ${cost:.2f}" for name in ("c3-standard-4", "c3-standard-8", "c3-highcpu-22") if (cost := dollars_an_hour(name))]
+    if prices_now:
+        print("       spot, an hour: " + ", ".join(prices_now) + "  (all: `job machines`)")
+    print("       a job starts about 15 s after its turn comes on Colab, about 70 s on Compute Engine")
+    print("now:   " + advice(colab["free"] > 0, gce["cpus_free"], gce["credit"]))
+
+
+def advice(colab_free: bool, cpus_free: int, known: dict | None) -> str:
+    plenty = bool(known and known["plenty"])
+    if colab_free:
+        return "Colab starts at once (--backend colab)" + ("; Compute Engine too (--backend gce --machine c3-standard-8)" if plenty and cpus_free >= 8 else "")
+    if cpus_free >= 4:
+        machine = "c3-standard-8" if cpus_free >= 8 else "c3-standard-4"
+        return (f"Colab is full; Compute Engine starts at once: --backend gce --machine {machine}" if plenty
+                else f"Colab is full: wait in its line, or if it is urgent pay for --backend gce --machine {machine}")
+    return "both are full: the job waits in line"
+
+
+def place_in_line(run_id: str, backend: str) -> str | None:
+    """After a submission, for whoever sent it: does the run start now, and if not, would the other backend?"""
+    started, waiting = queue_of(backend)
+    ids = [task["id"] for task in waiting]
+    slots = COLAB_SLOTS if backend == "colab" else GCE_PARALLEL
+    busy = len([task for task in started if task["id"] != run_id])
+    ahead = (ids.index(run_id) if run_id in ids else 0) + max(0, busy - slots + 1)
+    if not ahead:
+        return None
+    line = f"{ahead} in line before it on {backend} ({min(busy, slots)} of {slots} slots busy)"
+    if backend == "colab" and storage().get("JOB_BUCKET_ACCOUNT"):
+        free = gce_free()[0]
+        if free >= 4:
+            line += f". Compute Engine has {free} CPUs free now; {credit_line(credit())}. To move it: `job cancel {{}}` and submit with --backend gce (`job where`)"
+    elif backend == "gce":
+        others, queued = queue_of("colab")
+        if not queued and len(others) < COLAB_SLOTS:
+            line += ". Colab has a free slot now (`job where`)"
+    return line
 
 
 def machines(options) -> None:
@@ -1510,13 +1807,7 @@ def machines(options) -> None:
         return
     zone = gce_zones()[0]
     region = zone.rsplit("-", 1)[0]
-
-    def quotas(*command: str) -> dict:
-        listed = subprocess.run(["gcloud", "compute", *command, "--project", project(), "--format", "json(quotas)"], capture_output=True, text=True, timeout=120)
-        return {quota["metric"]: quota["limit"] - quota["usage"] for quota in json.loads(listed.stdout or "{}").get("quotas", [])}
-
-    regional, everywhere = quotas("regions", "describe", region), quotas("project-info", "describe")
-    free = int(min(regional.get("CPUS", 0), everywhere.get("CPUS_ALL_REGIONS", regional.get("CPUS", 0))))
+    free, regional, everywhere = gce_free()
     print(f"\ngce     --backend gce --machine TYPE [--on-demand] [--disk GB]   (spot unless --on-demand; {region})")
     limits = {metric[:-len("_CPUS")].lower(): int(left) for metric, left in regional.items()
               if metric.endswith("_CPUS") and not metric.startswith(("COMMITTED", "PREEMPTIBLE")) and left < free}
@@ -1570,8 +1861,64 @@ def ls(options) -> None:
         print(f"{run_id:44} {event['backend']:6} {event['state']:10} {detail:22} {event.get('owner') or ''}".rstrip())
 
 
+def log_lines(run_id: str) -> list[str]:
+    """The log's lines, or those of its last 8 MB."""
+    path = RUNS / run_id / "log"
+    if not path.exists():
+        return []
+    with open(path, "rb") as stream:
+        stream.seek(max(path.stat().st_size - (8 << 20), 0))
+        return stream.read().decode(errors="replace").splitlines()
+
+
+def task_lines(run_or_array: str) -> list[dict]:
+    """Each task of an array (or the one run) with its state now, also inside a pack still running, and its last words."""
+    array = array_of(run_or_array)
+    tasks = array_tasks(array) if array else {run_or_array: dict(state_of(run_or_array), run=run_or_array)}
+    logs: dict[str, list[str]] = {}
+    for name, task in tasks.items():
+        run_id = task.get("run")
+        lines = logs.setdefault(run_id, log_lines(run_id)) if run_id else []
+        if array and array.get("pack"):
+            number = name.rsplit("-t", 1)[1]
+            mark = f"[t{number}] "
+            for line in lines:
+                ended = re.fullmatch(rf"\[job\] task {number}: exit (-?\d+) after ([\d.]+) s", line)
+                if ended and task.get("state") not in TERMINAL:
+                    task.update(state="finished" if ended[1] == "0" else "failed", exit_code=int(ended[1]), seconds=float(ended[2]))
+            lines = [line[len(mark):] for line in lines if line.startswith(mark)]
+        else:
+            lines = [line for line in lines if not line.startswith(("[job]", "[colab]", "Deleted ["))]
+        task.update(task=name, last=next((line.strip() for line in reversed(lines) if line.strip()), ""))
+    return list(tasks.values())
+
+
 def status(options) -> None:
     array = array_of(options.id)
+    if not array and not (RUNS / options.id).is_dir():
+        sys.exit(f"job status: no run or array {options.id}")
+    if options.tasks:
+        listed = task_lines(options.id)
+        if options.json:
+            print(json.dumps([{key: task[key] for key in ("task", "run", "state", "exit_code", "seconds", "cpu_seconds", "peak_process_mb", "timed_out", "note", "last")
+                               if key in task} for task in listed], indent=1))
+            return
+        for task in listed:
+            took = f"{task['seconds']:g}s" if "seconds" in task else ""
+            print(f"{task['task']:40} {task.get('state') or 'submitted':10} {'exit=' + str(task['exit_code']) if 'exit_code' in task else '':9} {took:>9} {'cpu ' + format(task['cpu_seconds'], 'g') + 's' if 'cpu_seconds' in task else '':>13}  {task['last'][:160]}".rstrip())
+        return
+    if options.field:
+        kept = ARRAYS / (options.id + ".state.json")
+        facts = (json.loads(kept.read_text()) if kept.exists() else {"id": options.id, "state": "running"}) if array else dict(state_of(options.id))
+        if not array and "cpu_model" not in facts:          # known as soon as the job has begun: the runner's first line
+            found = next((line for line in log_lines(options.id) if line.startswith("[job] machine: ")), None)
+            if found:
+                facts["cpu_model"] = found[len("[job] machine: "):].rsplit(", ", 3)[0]
+        if options.field not in facts:
+            sys.exit(f"job status: {options.id} ({facts.get('state')}) has no {options.field}; it has: {' '.join(facts)}")
+        value = facts[options.field]
+        print(value if isinstance(value, str) else json.dumps(value))
+        return
     if array:
         print(json.dumps({"array": array, "state": json.loads((ARRAYS / (options.id + ".state.json")).read_text())
                           if (ARRAYS / (options.id + ".state.json")).exists() else {"state": "running"},
@@ -1600,6 +1947,26 @@ def log(options) -> None:
     sys.stdout.write(path.read_text(errors="replace"))
 
 
+def last_words(run_or_array: str, state: dict, lines: int) -> None:
+    """On stderr, for whoever waited: the verdict in a line, and for a failure the end of the log that tells why."""
+    said = [f"{state['state']}" + (f" (exit {state['exit_code']})" if "exit_code" in state else "")]
+    said += [f"{state['seconds']:.0f} s"] if "seconds" in state else []
+    said += [f"{len(state.get('failed', []))} of {state['tasks']} tasks failed"] if state.get("array") else []
+    said += [f"${state['dollars']:.2f}"] if state.get("dollars") else []
+    said += [state[key] for key in ("cpu_model", "note") if state.get(key)]
+    print(f"job: {run_or_array} " + ", ".join(said), file=sys.stderr)
+    if state["state"] != "failed" or not lines:
+        return
+    if not state.get("array"):
+        print("\n".join(log_lines(run_or_array)[-lines:]), file=sys.stderr)
+        return
+    failed = [task for task in task_lines(run_or_array) if task.get("state") == "failed"]
+    for task in failed[:20]:
+        print(f"  {task['task']}: exit {task.get('exit_code')}: {task['last'][:200] or task.get('note', '')}", file=sys.stderr)
+    if len(failed) > 20:
+        print(f"  ... and {len(failed) - 20} more (`job status {run_or_array} --tasks`)", file=sys.stderr)
+
+
 def wait(options) -> None:
     """Block until the run or array has ended. Reads the state files; asks nothing of Colab."""
     deadline = time.monotonic() + options.timeout * 60 if options.timeout else None
@@ -1616,7 +1983,11 @@ def wait(options) -> None:
                 options.id = state["retried_as"]
                 continue
         if state.get("state") in TERMINAL:
-            print(json.dumps(state))
+            print(json.dumps(state), flush=True)
+            try:
+                last_words(options.id, state, options.lines)
+            except Exception:
+                pass
             code = state.get("exit_code")
             sys.exit(code if isinstance(code, int) and 0 <= code <= 255 and not is_array else 0 if state["state"] == "finished" else 1)
         if deadline and time.monotonic() > deadline:
@@ -1741,7 +2112,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="job", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="action_name", required=True)
     s = commands.add_parser("submit"); s.set_defaults(action=submit)
-    s.add_argument("--name"); s.add_argument("--backend", choices=("colab", "gce", "local"), default="colab")
+    s.add_argument("--name"); s.add_argument("--backend", choices=("colab", "gce", "local", "any"), default="colab")
     s.add_argument("--machine"); s.add_argument("--high-mem", action="store_true")
     s.add_argument("--on-demand", action="store_true"); s.add_argument("--disk", type=int, metavar="GB")
     s.add_argument("--owner"); s.add_argument("--repo"); s.add_argument("--rev")
@@ -1759,8 +2130,10 @@ def main() -> None:
     s.add_argument("--cache-save", action=CacheOption, nargs=0)
     s.add_argument("--no-cache-save", action="store_true", help=argparse.SUPPRESS)      # the default now; accepted for old callers
     s.add_argument("command", nargs=argparse.REMAINDER)
-    p = commands.add_parser("ls"); p.set_defaults(action=ls); p.add_argument("--mine", action="store_true"); p.add_argument("--owner")
+    p = commands.add_parser("ls", aliases=["list"]); p.set_defaults(action=ls); p.add_argument("--mine", action="store_true"); p.add_argument("--owner")
     p = commands.add_parser("status"); p.set_defaults(action=status); p.add_argument("id")
+    p.add_argument("--tasks", action="store_true"); p.add_argument("--json", action="store_true"); p.add_argument("--field", metavar="NAME")
+    p = commands.add_parser("_pull"); p.set_defaults(action=pull); p.add_argument("id")
     p = commands.add_parser("cancel"); p.set_defaults(action=cancel); p.add_argument("id"); p.add_argument("--force", action="store_true")
     p = commands.add_parser("peek"); p.set_defaults(action=peek); p.add_argument("id"); p.add_argument("path", nargs="?")
     p.add_argument("-n", "--lines", type=int, default=40)
@@ -1769,11 +2142,14 @@ def main() -> None:
     l = commands.add_parser("log"); l.set_defaults(action=log); l.add_argument("-f", "--follow", action="store_true"); l.add_argument("id")
     commands.add_parser("watch").set_defaults(action=watch)
     commands.add_parser("usage").set_defaults(action=usage)
+    p = commands.add_parser("where"); p.set_defaults(action=where); p.add_argument("--json", action="store_true")
+    p = commands.add_parser("credit"); p.set_defaults(action=credit_command); p.add_argument("verb", nargs="?", choices=["set"]); p.add_argument("dollars", nargs="?", type=float)
+    p.add_argument("--until", metavar="YYYY-MM-DD"); p.add_argument("--hourly", type=float, default=0, metavar="DOLLARS")
     commands.add_parser("prices").set_defaults(action=lambda options: print(json.dumps({key: value for key, value in prices(refresh=True).items() if key != "shapes"}, indent=1)))
     p = commands.add_parser("report"); p.set_defaults(action=report); p.add_argument("--day", metavar="YYYY-MM-DD")
     p.add_argument("--save", action="store_true"); p.add_argument("--mail", action="store_true")
     p = commands.add_parser("machines"); p.set_defaults(action=machines); p.add_argument("--all", action="store_true")
-    t = commands.add_parser("wait"); t.set_defaults(action=wait); t.add_argument("id"); t.add_argument("--timeout", type=float, metavar="MINUTES")
+    t = commands.add_parser("wait"); t.set_defaults(action=wait); t.add_argument("id"); t.add_argument("--timeout", type=float, metavar="MINUTES"); t.add_argument("-n", "--lines", type=int, default=20)
     c = commands.add_parser("cache"); c.set_defaults(action=cache)
     c.add_argument("verb", choices=("ls", "rm")); c.add_argument("key", nargs="?")
     w = commands.add_parser("sweep"); w.set_defaults(action=sweep); w.add_argument("--unknown", action="store_true")

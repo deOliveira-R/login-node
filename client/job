@@ -1,12 +1,33 @@
 #!/usr/bin/env python3
 """job, on a workstation: the login node's `job` command without typing ssh.
 
-    job submit [the node's options] [--worktree DIR] -- COMMAND
+    job where              which backend to use now: what is free, who waits, the price
+    job submit [the node's options] [--profile NAME] [--worktree DIR]
+               [--wait | --fetch DEST] -- COMMAND
+                           --wait: stay until the job has ended, as 'job wait';
+                           --fetch: that, and bring its results to DEST
     job fetch ID [DEST]    bring a run's log, result.json and out/ here
-                           (DEST/ID/, default ./job-results/ID/; an array: every member)
+                           (DEST/ID/, default ./job-results/ID/; an array: every
+                           member); of a run still going, what it has written so
+                           far. ID-tN brings one task of a packed array
+    job wait ID --fetch [DEST]
+                           wait, then fetch: the folders are printed after the event
+    job profiles           the profiles that apply here, and the file they are in
     job data put NAME DIR  store a directory of this machine as a dataset
     job ...                anything else goes to the node as it is:
                            ls, status, log, peek, wait, cancel, watch, usage, cache, data
+
+A profile is a name for options one would type every time. They are in a file
+.job-profiles in the current folder or one above it (or the --worktree's), else
+in ~/.config/login-node/profiles, written as on the command line:
+
+    [gate]
+    --backend gce --machine c3-highcpu-22 --retry
+    --setup 'uv venv --python 3.12 && uv pip install -e .'
+    --time-cap 60     # a comment
+
+`job submit --profile gate --time-cap 90 -- COMMAND` puts them where --profile
+stands: an option given after it wins, and one that may be repeated is added.
 
 The node is named in ~/.config/login-node/client.env as JOB_NODE=user@host (or
 in $JOB_NODE). Install by linking this file into a directory on the PATH.
@@ -26,7 +47,7 @@ point outside the tree; the untracked files that do travel are listed.
 """
 from __future__ import annotations      # macOS's own python3 is 3.9
 
-import os, shlex, shutil, subprocess, sys, tempfile
+import json, os, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 REMOTE = 'export PATH=$HOME/.local/bin:$PATH XDG_RUNTIME_DIR=/run/user/$(id -u); '
@@ -94,9 +115,78 @@ def worktree(tree: Path, repo: str | None, rev: str | None) -> tuple[str, str, b
     return repo, rev, patch
 
 
+def profiles(start: Path) -> tuple[Path | None, dict[str, list[str]]]:
+    """The file of profiles nearest to a folder, and the options each name stands for."""
+    places = [folder / ".job-profiles" for folder in (start, *start.parents)] + [Path.home() / ".config" / "login-node" / "profiles"]
+    file = next((place for place in places if place.is_file()), None)
+    texts: dict[str, list[str]] = {}
+    for line in file.read_text().splitlines() if file else []:
+        bare = line.strip()
+        if bare.startswith("[") and bare.endswith("]"):
+            current = texts.setdefault(bare[1:-1].strip(), [])
+        elif texts:
+            current.append(line)
+        elif bare and not bare.startswith("#"):
+            sys.exit(f"job: {file}: options before the first [name]")
+    found = {}
+    for name, lines in texts.items():
+        try:
+            found[name] = shlex.split("\n".join(lines), comments=True)
+        except ValueError as error:
+            sys.exit(f"job: {file}: profile {name}: {error}")
+        if "--" in found[name] or any(word.partition("=")[0] == "--profile" for word in found[name]):
+            sys.exit(f"job: {file}: profile {name}: a profile holds options only, no command and no other profile")
+    return file, found
+
+
+def with_profiles(options: list[str]) -> list[str]:
+    """The options with each --profile NAME replaced by what it stands for."""
+    start = Path.cwd()
+    for index, word in enumerate(options):
+        name, _, attached = word.partition("=")
+        if name == "--worktree":
+            start = Path(attached or (options[index + 1] if index + 1 < len(options) else ".")).resolve()
+    result, position = [], 0
+    while position < len(options):
+        name, _, value = options[position].partition("=")
+        if name != "--profile":
+            result.append(options[position])
+            position += 1
+            continue
+        if not value:
+            position += 1
+            value = options[position] if position < len(options) else sys.exit("job: --profile needs a name")
+        position += 1
+        file, known = profiles(start)
+        if value not in known:
+            sys.exit(f"job: no profile {value}" + (f" in {file}; it has: {' '.join(known)}" if file else f": no .job-profiles in {start} or above it"))
+        result += known[value]
+    return result
+
+
 def submit(arguments: list[str]) -> int:
     split = arguments.index("--") if "--" in arguments else len(arguments)
-    options, command = arguments[:split], arguments[split:]
+    options, command = with_profiles(arguments[:split]), arguments[split:]
+    stay, options = "--wait" in options, [word for word in options if word != "--wait"]
+    bring: list[str] = []
+    if "--fetch" in options:
+        index = options.index("--fetch")
+        if index + 1 >= len(options) or options[index + 1].startswith("-"):
+            sys.exit("job submit: --fetch needs the folder to put the results in")
+        bring = ["--fetch", options[index + 1]]
+        del options[index:index + 2]
+
+    def send(words: list[str]) -> int:
+        if not stay and not bring:
+            return ssh(COMMAND + " submit " + shlex.join(words)).returncode
+        owner = f"export JOB_OWNER={shlex.quote(os.environ['JOB_OWNER'])}; " if os.environ.get("JOB_OWNER") else ""
+        done = subprocess.run(["ssh", node(), REMOTE + owner + COMMAND + " submit " + shlex.join(words)], stdout=subprocess.PIPE, text=True)
+        sys.stdout.write(done.stdout)
+        sys.stdout.flush()
+        if done.returncode != 0:
+            return done.returncode
+        return wait([done.stdout.split()[0], *bring]) if bring else ssh(COMMAND + " wait " + shlex.quote(done.stdout.split()[0])).returncode
+
     values = {"--repo": None, "--rev": None, "--worktree": None}
     local: list[tuple[int, Path]] = []                  # option positions whose value is a file on this machine
     kept: list[str] = []
@@ -139,7 +229,7 @@ def submit(arguments: list[str]) -> int:
             if not file.is_file():
                 sys.exit(f"job: no such file: {file}")
         if not local:
-            return ssh(COMMAND + " submit " + shlex.join(kept + command)).returncode
+            return send(kept + command)
         made = ssh(f"mkdir -p $HOME/{JOBS}/incoming && mktemp -d $HOME/{JOBS}/incoming/XXXXXXXX", capture=True)
         if made.returncode != 0:
             sys.exit("job: could not make a folder on the node: " + made.stderr.strip())
@@ -149,7 +239,7 @@ def submit(arguments: list[str]) -> int:
                 sys.exit("job: copying files to the node failed")
             for index, file in local:
                 kept[index] = f"{incoming}/{file.name}"
-            return ssh(COMMAND + " submit " + shlex.join(kept + command)).returncode
+            return send(kept + command)
         finally:                                        # the run keeps its own copy of what it was given
             ssh("rm -rf " + shlex.quote(incoming), capture=True)
 
@@ -174,20 +264,39 @@ def fetch(arguments: list[str]) -> int:
     if not arguments:
         sys.exit("job fetch: which ID?")
     run_id, destination = arguments[0], Path(arguments[1] if len(arguments) > 1 else "job-results")
-    listed = ssh(f"d=$HOME/{JOBS}; if [ -f $d/arrays/{shlex.quote(run_id)}.json ]; then "
-                 f"python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))[\"members\"])' $d/arrays/{shlex.quote(run_id)}.json; "
-                 f"elif [ -d $d/runs/{shlex.quote(run_id)} ]; then echo {shlex.quote(run_id)}; fi", capture=True)
-    members = listed.stdout.split()
-    if not members:
-        sys.exit(f"job fetch: the node has no run or array {run_id}")
-    destination.mkdir(parents=True, exist_ok=True)
-    code = 0
-    for member in members:
-        code |= subprocess.run(["rsync", "-a", "--exclude", "upload.*", "--exclude", "patch", "--exclude", "meta.json",
-                                "--exclude", "pueue-task", "--exclude", "token", "--exclude", "/root", "--exclude", "/root.*", f"{node()}:{JOBS}/runs/{member}/",
-                                str(destination / member) + "/"]).returncode
-        print(destination / member)
+    listed = ssh(f"{COMMAND} _pull {shlex.quote(run_id)}", capture=True)
+    sys.stderr.write(listed.stderr)
+    code = 1 if listed.returncode else 0
+    folders = []
+    for line in listed.stdout.splitlines():
+        source, _, place = line.partition("\t")
+        target = destination / place
+        target.mkdir(parents=True, exist_ok=True)
+        code |= subprocess.run(["rsync", "-a", *(word for name in ("/upload.*", "/patch", "/meta.json", "/pueue-task", "/pid", "/token", "/instance", "/live",
+                                                                  "/peek", "/root", "/root.*") if "/out/" not in "/" + place for word in ("--exclude", name)),
+                                f"{node()}:{source}", str(target) + "/"]).returncode
+        folders.append(destination / place.rstrip("/"))
+    for folder in folders:
+        print(folder)
     return code
+
+
+def wait(arguments: list[str]) -> int:
+    """job wait ID --fetch [DEST]: the node's wait, then fetch. The exit code is the job's own."""
+    index = arguments.index("--fetch")
+    destination = arguments[index + 1:index + 2] if index + 1 < len(arguments) and not arguments[index + 1].startswith("-") else []
+    rest = arguments[:index] + arguments[index + 1 + len(destination):]
+    if not rest or (rest[0].startswith("-")):
+        sys.exit("job wait: give the ID first: job wait ID --fetch [DEST]")
+    done = subprocess.run(["ssh", node(), REMOTE + COMMAND + " wait " + shlex.join(rest)], stdout=subprocess.PIPE, text=True)
+    sys.stdout.write(done.stdout)
+    sys.stdout.flush()
+    try:
+        ended = json.loads(done.stdout.splitlines()[-1])["id"]      # a retried run ends under another id
+    except (IndexError, ValueError, KeyError):
+        return done.returncode or 1                                  # it has not ended, or there is no such run
+    fetched = fetch([ended, *destination])
+    return done.returncode or fetched
 
 
 def main() -> int:
@@ -199,6 +308,14 @@ def main() -> int:
         return submit(arguments[1:])
     if arguments[0] == "fetch":
         return fetch(arguments[1:])
+    if arguments[0] == "wait" and "--fetch" in arguments:
+        return wait(arguments[1:])
+    if arguments[0] == "profiles":
+        file, known = profiles(Path.cwd())
+        print(file or "no .job-profiles here or above, and no ~/.config/login-node/profiles")
+        for name, words in known.items():
+            print(f"  {name}: {shlex.join(words)}")
+        return 0
     if arguments[:2] == ["data", "put"]:
         return data_put(arguments[2:])
     follows = arguments[0] == "watch" or (arguments[0] == "log" and ("-f" in arguments or "--follow" in arguments))
