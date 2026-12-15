@@ -29,7 +29,9 @@
                            a day's runs per owner (yesterday's by default): how
                            they ended, what they used, what was lost or refused
     job machines [--all]   what --machine can be on each backend, the quota left,
-                           and what runs have found those machines to be
+                           what a Compute Engine machine costs an hour, and what
+                           runs have found those machines to be
+    job prices             read Google's price list again (kept a week otherwise)
     job cache ls           the caches: size, when written, by which run, at which revision
     job cache rm KEY       delete a cache
     job data ls            the datasets, likewise
@@ -588,7 +590,7 @@ def project() -> str:
     return _cached["project"]
 
 
-def prices(refresh: bool = False) -> dict:
+def prices(refresh: bool = False, kept_only: bool = False) -> dict:
     """Google's list prices for the node's region, in dollars: per CPU hour and per GB of memory hour of
     each machine series, spot and on demand, per GB of disk per month, and the shape of each machine type.
     Kept in ~/jobs/prices.json and read again from Google's price list when a week old. {} if not to be had."""
@@ -597,8 +599,8 @@ def prices(refresh: bool = False) -> dict:
         known = json.loads(kept.read_text())
     except (OSError, ValueError):
         known = {}
-    if known and not refresh and known.get("until", 0) > time.time():
-        return known
+    if kept_only or (known and not refresh and known.get("until", 0) > time.time()):
+        return known            # the end of a run takes what is kept, however old: it never waits for a price list
     try:
         region = gce_zones()[0].rsplit("-", 1)[0]
         series, disk, page = {}, None, ""
@@ -649,7 +651,7 @@ def prices(refresh: bool = False) -> dict:
 
 def dollars_an_hour(machine: str | None, spot: bool = True, disk_gb: int = 0, known: dict | None = None) -> float | None:
     """What a machine of this type costs an hour at list price, with its disk; None if the price list does not say."""
-    known = prices() if known is None else known
+    known = prices(kept_only=True) if known is None else known
     rate = known.get("series", {}).get((machine or "").split("-")[0], {}).get("spot" if spot else "on_demand", {})
     shape = known.get("shapes", {}).get(machine or "")
     if not shape or "core" not in rate or "ram" not in rate:
@@ -1552,7 +1554,9 @@ def report_text(day: str) -> str:
         row["hours"] += event.get("seconds", 0) / 3600
         if event["backend"] == "gce":
             row["machine_hours"] += event.get("machine_hours", 0)
-            row["dollars"] += event.get("dollars", 0)
+            if "dollars" not in event:      # a run from before prices were kept: at today's price
+                event["dollars"] = event.get("machine_hours", 0) * (dollars_an_hour(event.get("machine"), event.get("spot", True), 50) or 0)
+            row["dollars"] += event["dollars"]
             kind = f"{event.get('machine')}{'' if event.get('spot', True) else ' on demand'}"
             hours[kind] = hours.get(kind, 0) + event.get("machine_hours", 0)
         try:        # refused allocations are at the head of a run's log
@@ -1572,10 +1576,10 @@ def report_text(day: str) -> str:
     text.append(f"{'owner':16} {'runs':>5} {'ok':>5} {'failed':>7} {'cancelled':>10} {'lost':>5} {'run hours':>10} {'Colab units':>12} {'GCE hours':>10} {'GCE $':>8}")
     for owner, row in sorted(owners.items()):
         text.append(f"{owner:16} {row['runs']:>5} {row['finished']:>5} {row['failed']:>7} {row['cancelled']:>10} {row['lost']:>5} {row['hours']:>10.1f} "
-                    f"{row['units']:>12.2f} {row['machine_hours']:>10.1f} {row['dollars']:>8.2f}")
+                    f"{row['units']:>12.2f} {row['machine_hours']:>10.2f} {row['dollars']:>8.3f}")
     total = {key: sum(row[key] for row in owners.values()) for key in ("runs", "finished", "failed", "cancelled", "lost", "hours", "units", "machine_hours", "dollars")}
     text.append(f"{'all':16} {total['runs']:>5} {total['finished']:>5} {total['failed']:>7} {total['cancelled']:>10} {total['lost']:>5} {total['hours']:>10.1f} "
-                f"{total['units']:>12.2f} {total['machine_hours']:>10.1f} {total['dollars']:>8.2f}")
+                f"{total['units']:>12.2f} {total['machine_hours']:>10.2f} {total['dollars']:>8.3f}")
     text += ["", "\"failed\" counts every run that did not end with exit code 0; \"lost\" are those among them that failed for a reason",
              "not the job's own (a runtime or a transfer lost, an allocation refused)."]
     try:
@@ -1595,6 +1599,8 @@ def report_text(day: str) -> str:
 def report(options) -> None:
     """Print a day's report (yesterday's by default); --save keeps it in ~/jobs/reports/, --mail sends it."""
     day = options.day or time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    if (JOBS / "prices.json").exists():
+        prices()            # a node that keeps a price list keeps it fresh here, once a day
     text = report_text(day)
     sys.stdout.write(text)
     if options.save:

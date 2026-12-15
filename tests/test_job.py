@@ -563,6 +563,15 @@ class Machines(unittest.TestCase):
         cls.job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job_node", loader))
         loader.exec_module(cls.job)
 
+    def test_a_machine_costs_its_cpus_its_memory_and_its_disk(self):
+        known = {"series": {"e2": {"spot": {"core": 0.01, "ram": 0.001}, "on_demand": {"core": 0.02, "ram": 0.003}}, "c3": {"spot": {"core": 0.01}}},
+                 "shapes": {"e2-standard-8": [8, 32], "c3-standard-4": [4, 16]}, "disk_gb_month": 0.073}
+        self.assertAlmostEqual(self.job.dollars_an_hour("e2-standard-8", True, known=known), 0.112)
+        self.assertAlmostEqual(self.job.dollars_an_hour("e2-standard-8", False, 100, known=known), 0.266)
+        for unknown in ("c3-standard-4", "e2-standard-2", "n2-standard-8", None):      # no price is better than a wrong one
+            self.assertIsNone(self.job.dollars_an_hour(unknown, True, known=known))
+        self.assertIsNone(self.job.dollars_an_hour("e2-standard-8", True, known={}))
+
     def test_colab_machines_become_the_cli_options(self):
         self.assertEqual(self.job.colab_flags("cpu"), [])
         self.assertEqual(self.job.colab_flags("cpu-highmem"), ["--high-mem"])
