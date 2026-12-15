@@ -201,6 +201,12 @@ CHUNK = 64 << 20                            # as in lib/job_runner.py: the cache
 ALLOCATE_COOLDOWN = int(os.environ.get("JOB_ALLOCATE_COOLDOWN", 60))     # seconds between two `colab new`, each of which retries by itself
 ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then the run fails as an infrastructure failure
 CROWDED_RECHECK = int(os.environ.get("JOB_CROWDED_RECHECK", 600))        # seconds before asking again while our own sessions fill the account
+# After `colab exec` has lost its connection, in seconds:
+EXEC_ATTEMPTS = 3                                                        # times the runner is sent, when it had not begun
+LOST_GRACE = float(os.environ.get("JOB_LOST_GRACE", 30))                 # an exec that said so and has not ended by then hangs
+START_GRACE = float(os.environ.get("JOB_START_GRACE", 120))              # no sign of life by then: the runner never began
+SILENT_LIMIT = float(os.environ.get("JOB_SILENT_LIMIT", 900))            # no new sign of life for so long: the runtime is lost
+FOLLOW_POLL = float(os.environ.get("JOB_FOLLOW_POLL", 30))
 STORAGE = Path(os.environ.get("JOB_STORAGE", Path.home() / ".config" / "login-node" / "job-storage.env"))
 TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
 GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
@@ -296,18 +302,27 @@ def array_tasks(array: dict) -> dict[str, dict]:
         return {member: dict(state_of(member), run=member) for member in array["members"]}
     tasks = {}
     for member in array["members"]:
-        state = state_of(member)
+        state, ended = state_of(member), {}
         try:
             carried = json.loads((RUNS / member / "meta.json").read_text())["pack"]["tasks"]
-            ended = json.loads((RUNS / member / "result.json").read_text()).get("tasks", {}) if state.get("state") in TERMINAL else {}
         except (OSError, ValueError, KeyError):
-            carried, ended = [], {}
+            carried = []            # its tasks are accounted for below
+        if state.get("state") in TERMINAL:
+            try:
+                ended = json.loads((RUNS / member / "result.json").read_text()).get("tasks") or {}
+            except (OSError, ValueError):
+                pass                # no result came back: every task it carried ends as the run did
         for task in carried:
             own = ended.get(str(task))
             if own and state.get("state") != "cancelled":
                 tasks[f"{array['id']}-t{task}"] = {"state": "finished" if own["exit_code"] == 0 else "failed", "run": member, **own}
             else:
-                tasks[f"{array['id']}-t{task}"] = {key: state[key] for key in ("state", "exit_code", "failed_stage", "note", "infrastructure") if key in state} | {"run": member}
+                tasks[f"{array['id']}-t{task}"] = {key: state[key] for key in ("state", "exit_code", "timed_out", "failed_stage", "note", "infrastructure") if key in state} | {"run": member}
+            if own is None and tasks[f"{array['id']}-t{task}"].get("state") == "finished":      # a run cannot vouch for a task it says nothing of
+                tasks[f"{array['id']}-t{task}"].update(state="failed", note="the run reported nothing about this task")
+    if all(state_of(member).get("state") in TERMINAL for member in array["members"]):
+        for task in range(1, array.get("tasks", 0) + 1):            # whatever went wrong, no task is left out of the verdict
+            tasks.setdefault(f"{array['id']}-t{task}", {"state": "failed", "note": "no run accounts for this task", "infrastructure": True})
     return tasks
 
 
@@ -502,7 +517,91 @@ class Colab:
             raise RuntimeError(f"upload of {local.name} failed")
 
     def execute(self, limit: float | None) -> int:
-        return self.colab("exec", "--session", self.session, "--timeout", "0", "--file", str(RUNNER), timeout=limit)
+        """Run the runner on the runtime. `colab exec` can lose its connection, and then it may hang instead of
+        ending (2026-12-14: before the runner was even sent, and the runtime idled until its time cap). The runner
+        writes the time to ROOT.alive every 20 s, so what became of it can be asked of the runtime itself."""
+        deadline = time.monotonic() + limit if limit else None
+        for attempt in range(1, EXEC_ATTEMPTS + 1):
+            code, lost = self.exec_once(deadline, limit)
+            if code == 0 and not lost:
+                return 0
+            began = self.follow(deadline, limit, patient=lost)
+            if began is not None:
+                return 0 if began else 1
+            if not lost:
+                return code or 1
+            self.say(f"the connection was lost before the job began (attempt {attempt} of {EXEC_ATTEMPTS})")
+        return 1
+
+    def say(self, line: str) -> None:
+        self.log.write(f"[job] {line}\n".encode())
+        self.log.flush()
+
+    def exec_once(self, deadline: float | None, limit: float | None) -> tuple[int, bool]:
+        """One `colab exec`: its exit code, and whether its last words were that the connection was lost."""
+        process = subprocess.Popen(["colab", "exec", "--session", self.session, "--timeout", "0", "--file", str(RUNNER)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        heard = {"tail": b"", "at": time.monotonic()}
+
+        def relay() -> None:
+            while data := os.read(process.stdout.fileno(), 65536):
+                self.log.write(data)
+                self.log.flush()
+                heard.update(tail=(heard["tail"] + data)[-400:], at=time.monotonic())
+
+        def lost() -> bool:
+            return heard["tail"].rstrip().endswith(b"RuntimeError: Connection was lost.")
+
+        reader = threading.Thread(target=relay, daemon=True)
+        reader.start()
+        try:
+            while process.poll() is None:
+                if lost() and time.monotonic() - heard["at"] > LOST_GRACE:
+                    break
+                if deadline and time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired("colab exec", limit)
+                time.sleep(0.5)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            reader.join(10)
+        return process.returncode, lost()
+
+    def follow(self, deadline: float | None, limit: float | None, patient: bool) -> bool | None:
+        """After `colab exec` ended badly: True once the runner has left its result, False if it was running and
+        has fallen silent, None if it never began. While it lives it is waited for; only its log is missed."""
+        local, beat, told = Path(f"{self.path}.alive"), None, False
+        changed = time.monotonic()
+        try:
+            while True:
+                if self.quietly(".result.json", local):
+                    return True
+                now = local.read_text() if self.quietly(".alive", local) else None
+                if now and now != beat:
+                    beat, changed = now, time.monotonic()
+                    if not told:
+                        self.say("the connection to the runtime was lost, but the job is there: waiting for its result (its output from here on is not in this log)")
+                        told = True
+                silent = time.monotonic() - changed
+                if beat is None and (not patient or silent > START_GRACE):
+                    return None
+                if beat is not None and silent > SILENT_LIMIT:
+                    self.say(f"the job on the runtime has given no sign of life for {silent / 60:.0f} minutes: the runtime is taken as lost")
+                    return False
+                if deadline and time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired("colab exec", limit)
+                time.sleep(FOLLOW_POLL)
+        finally:
+            local.unlink(missing_ok=True)
+
+    def quietly(self, suffix: str, local: Path) -> bool:
+        """`get` without a word in the log, for asking again and again."""
+        local.unlink(missing_ok=True)
+        try:
+            return self.peek(self.session[len(SESSION_PREFIX):], suffix, local)
+        except subprocess.TimeoutExpired:
+            return False
 
     def get(self, suffix: str, local: Path) -> bool:
         return self.colab("download", "--session", self.session, f"{self.root}{suffix}", str(local), timeout=900, attempts=3) == 0
@@ -1490,9 +1589,14 @@ def status(options) -> None:
 
 def log(options) -> None:
     path = RUNS / options.id / "log"
+    if not path.parent.is_dir():
+        array = array_of(options.id)
+        sys.exit(f"job log: {options.id} is an array; its runs are: {' '.join(array['members'])}" if array else f"job log: no run {options.id}")
     if options.follow:
         path.touch()
         os.execvp("tail", ["tail", "-n", "+1", "-F", str(path)])
+    if not path.exists():
+        sys.exit(f"job log: {options.id} has no log yet: it is {state_of(options.id).get('state') or 'not started'}")
     sys.stdout.write(path.read_text(errors="replace"))
 
 

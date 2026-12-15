@@ -5,7 +5,7 @@ It answers the commands `job` uses (new, upload, exec, download, stop, sessions,
 real CLI's words where `job` reads them. $FAKE_COLAB/refuse holds lines to refuse the next
 allocations with, one per `new`: "crowded" (the account has too many sessions) or "busy" (HTTP 503).
 """
-import os, shutil, subprocess, sys
+import os, shutil, subprocess, sys, time
 from pathlib import Path
 
 home = Path(os.environ["FAKE_COLAB"])
@@ -31,6 +31,18 @@ if command == "new":
 elif command == "upload":
     shutil.copy2(plain[0], inside(plain[1]))
 elif command == "exec":
+    # $FAKE_COLAB/drop holds how the next execs go wrong, one word each: the connection is lost and the CLI
+    # hangs "before" the code is sent or "during" the job; or the runtime has "died" and the CLI ends.
+    drops = (home / "drop").read_text().split() if (home / "drop").exists() else []
+    if drops:
+        (home / "drop").write_text("\n".join(drops[1:]))
+        if drops[0] == "died":
+            sys.exit("[colab] Session appears to be lost (404/401). Cleaning up.")
+        if drops[0] == "during":
+            subprocess.Popen([sys.executable, arguments[arguments.index("--file") + 1]], env=dict(os.environ, JOB_ROOT=str(inside("/content/job"))),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        print("RuntimeError: Connection was lost.", flush=True)
+        time.sleep(600)
     sys.exit(subprocess.run([sys.executable, arguments[arguments.index("--file") + 1]], env=dict(os.environ, JOB_ROOT=str(inside("/content/job")))).returncode)
 elif command == "download":
     if not inside(plain[0]).is_file():

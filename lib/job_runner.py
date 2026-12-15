@@ -312,8 +312,21 @@ def checkpoints(root: Path, spec: dict, out: Path, done: threading.Event) -> Non
             print(f"[job] checkpoint not written: {error}", flush=True)
 
 
+def heartbeat(root: Path) -> None:
+    """Say that the runner lives, for a node that has lost its connection to it. Until the process ends:
+    saving a cache or packing the output can take long too."""
+    while True:
+        try:
+            Path(f"{root}.alive.new").write_text(f"{time.time():.0f}\n")
+            Path(f"{root}.alive.new").replace(f"{root}.alive")
+        except OSError:         # a full disk: the next round may do better
+            pass
+        time.sleep(20)
+
+
 def main() -> None:
     root = Path(os.environ.get("JOB_ROOT", "/content/job"))
+    threading.Thread(target=heartbeat, args=(root,), daemon=True).start()
     spec = json.loads(Path(f"{root}.spec.json").read_text())
     work, out = root / "work", root / "out"
     for directory in (work, out):

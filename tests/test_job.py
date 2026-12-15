@@ -506,7 +506,8 @@ class ColabBackend(JobCase):
         cls.colab = cls.root / "colab"
         cls.colab.mkdir()
         cls.env.update(FAKE_COLAB=str(cls.colab), PATH=f"{REPO / 'tests' / 'fake'}:{cls.env['PATH']}", JOB_GROUP="default",
-                       JOB_ALLOCATE_COOLDOWN="1", JOB_ALLOCATE_ATTEMPTS="3", JOB_CROWDED_RECHECK="3")
+                       JOB_ALLOCATE_COOLDOWN="1", JOB_ALLOCATE_ATTEMPTS="3", JOB_CROWDED_RECHECK="3",
+                       JOB_LOST_GRACE="1", JOB_START_GRACE="3", JOB_SILENT_LIMIT="60", JOB_FOLLOW_POLL="1")
 
     def colab_job(self, *arguments: str) -> tuple[str, dict]:
         done = self.job("submit", "--backend", "colab", *arguments)
@@ -540,6 +541,45 @@ class ColabBackend(JobCase):
         self.assertEqual(state["state"], "finished", self.log(run_id))
         self.assertEqual(self.log(run_id).count("waiting for one to end"), 3)
         self.assertNotIn("no runtime (attempt", self.log(run_id))
+
+    def test_a_connection_lost_before_the_job_began_sends_it_again(self):
+        (self.colab / "drop").write_text("before\n")
+        run_id, state = self.colab_job("--", "echo ran >> $JOB_OUT/o.txt")
+        self.assertEqual(state["state"], "finished", self.log(run_id))
+        self.assertIn("lost before the job began (attempt 1 of 3)", self.log(run_id))
+        self.assertEqual((self.folder(run_id) / "out" / "o.txt").read_text(), "ran\n")
+        (self.colab / "drop").write_text("before\nbefore\nbefore\n")
+        run_id, state = self.colab_job("--", "true")
+        self.assertEqual((state["state"], state["infrastructure"]), ("failed", True), self.log(run_id))
+
+    def test_a_connection_lost_while_the_job_runs_does_not_lose_the_job(self):
+        (self.colab / "drop").write_text("during\n")
+        run_id, state = self.colab_job("--", "sleep 6; echo ran >> $JOB_OUT/o.txt; exit 3")
+        self.assertEqual((state["state"], state["exit_code"]), ("failed", 3), self.log(run_id))
+        self.assertNotIn("infrastructure", state)
+        self.assertIn("the job is there", self.log(run_id))
+        self.assertEqual((self.folder(run_id) / "out" / "o.txt").read_text(), "ran\n")       # once
+
+    def test_a_pack_that_never_reported_fails_its_tasks_in_the_verdict(self):
+        (self.colab / "drop").write_text("died\n")
+        done = self.job("submit", "--backend", "colab", "--array", "4", "--pack", "2", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        array_id = done.stdout.split()[0]
+        waited = self.job("wait", array_id)
+        verdict = json.loads(waited.stdout)
+        self.assertEqual((waited.returncode, verdict["state"], verdict["tasks"], verdict["runs"]), (1, "failed", 4, 2))
+        self.assertEqual(verdict["failed"], [f"{array_id}-t1", f"{array_id}-t2"])
+        members = json.loads(self.job("status", array_id).stdout)["members"]
+        self.assertEqual([members[f"{array_id}-t{task}"]["state"] for task in (1, 2, 3, 4)], ["failed", "failed", "finished", "finished"])
+
+    def test_the_log_of_a_run_without_one_is_explained(self):
+        for run_id, said in (("no-such-run", "no run"), ("waiting", "no log yet")):
+            if run_id == "waiting":
+                (self.folder("waiting")).mkdir(parents=True)
+            done = self.job("log", run_id)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn(said, done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
 
     def test_other_refusals_are_asked_again_a_number_of_times_and_then_fail_the_run(self):
         (self.colab / "refuse").write_text("busy\n")

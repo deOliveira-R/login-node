@@ -24,6 +24,8 @@ The tree and its index are left untouched: the diff is made with a temporary
 index. Files git ignores are not part of it, nor are untracked links that
 point outside the tree; the untracked files that do travel are listed.
 """
+from __future__ import annotations      # macOS's own python3 is 3.9
+
 import os, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
