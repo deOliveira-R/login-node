@@ -7,7 +7,7 @@
 set -euo pipefail
 PUEUE_VERSION=${PUEUE_VERSION:-v4.0.5}
 COLAB_PARALLEL=${COLAB_PARALLEL:-4}
-GCE_PARALLEL=${GCE_PARALLEL:-4}
+GCE_PARALLEL=${GCE_PARALLEL:-8}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 bin="$HOME/.local/bin"; mkdir -p "$bin" "$HOME/jobs"
 export PATH="$bin:$PATH" XDG_RUNTIME_DIR="/run/user/$(id -u)"

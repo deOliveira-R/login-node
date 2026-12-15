@@ -48,11 +48,32 @@ reporter=$!
 {
   echo "[job] machine $(metadata machine-type | sed 's#.*/##') in $(metadata zone | sed 's#.*/##'): $(nproc) CPUs"
   # What a Colab runtime has and a stock Ubuntu image lacks, as far as jobs have needed it: a compiler, pigz, uv.
-  { apt-get -o DPkg::Lock::Timeout=300 -qq update &&
-      NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=300 -qq install -y build-essential pkg-config pigz unzip python3-venv &&
+  # The image updates itself after boot: on a machine made for one job that only takes the package lock and the CPU.
+  # Each step says when it was done: preparing takes some 30 s, but one machine in seven took up to 400 s, in the
+  # package step: the download from the region's mirror stalls (2026-12-15). It takes some 5 s when it does not, so it
+  # is cut after 25 s and asked of Ubuntu's main server.
+  updates="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service"
+  steps=""
+  step() { steps="$steps $1 $SECONDS s,"; }
+  step began
+  { echo "holding the package lock at the start: $(fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock 2>&1 | tr -s ' \n' ' ')"
+    ps -eo pid,etimes,args | grep -E "apt|dpkg|unattended" | grep -v grep
+    systemctl mask --now $updates; dpkg --configure -a; } > /var/log/job-prepare.log 2>&1
+  step "updates off"
+  apt() { NEEDRESTART_SUSPEND=1 timeout "$1" apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 -o Acquire::http::Timeout=10 -qq "${@:2}"; }
+  packages="build-essential pkg-config pigz unzip python3-venv"
+  download() { apt 60 update && step "package lists" && apt 25 install -y --download-only $packages && step download; }
+  elsewhere() {
+    step "download stalled"
+    sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com#http://archive.ubuntu.com#' /etc/apt/sources.list /etc/apt/sources.list.d/*
+    download
+  }
+  { { download || elsewhere || elsewhere; } && apt 600 install -y $packages && step packages &&
       curl --location --silent --show-error --fail https://astral.sh/uv/install.sh |
-        env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh; } > /var/log/job-prepare.log 2>&1 ||
+        env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh && step uv; } >> /var/log/job-prepare.log 2>&1 ||
     { echo "[job] preparing the machine failed; the job runs on what there is:"; tail -n 20 /var/log/job-prepare.log; }
+  echo "[job] prepared:${steps%,}"
+  [ "$SECONDS" -lt 90 ] || { echo "[job] that was slow; what the package tools were doing:"; head -n 12 /var/log/job-prepare.log; }
   echo "[job] machine prepared $SECONDS s after its start script began"
 } >> "$ROOT.log" 2>&1
 

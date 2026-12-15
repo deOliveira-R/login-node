@@ -9,6 +9,7 @@ jobs clone is made on the spot, so no network is needed either.
 """
 import hashlib, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 JOB, RUNNER, CLIENT = REPO / "bin" / "job", REPO / "lib" / "job_runner.py", REPO / "client" / "job"
@@ -685,6 +686,37 @@ class Machines(unittest.TestCase):
         for unknown in ("c3-standard-4", "e2-standard-2", "n2-standard-8", None):      # no price is better than a wrong one
             self.assertIsNone(self.job.dollars_an_hour(unknown, True, known=known))
         self.assertIsNone(self.job.dollars_an_hour("e2-standard-8", True, known={}))
+
+    def test_a_machine_is_advised_only_if_its_own_quota_has_room(self):
+        quotas = (9, {"C3_CPUS": 2, "SSD_TOTAL_GB": 300}, {})
+        self.assertEqual((self.job.cpus_left("c3-standard-8", quotas), self.job.cpus_left("c3d-standard-8", quotas)), (2, 9))
+        self.assertEqual(self.job.fits_now(quotas), "c3d-standard-8")
+        self.assertEqual(self.job.fits_now((31, {"C3_CPUS": 24}, {})), "c3-standard-8")
+        self.assertEqual(self.job.fits_now((5, {"C3_CPUS": 2}, {})), "c3d-standard-4")
+        self.assertIsNone(self.job.fits_now((2, {}, {})))
+        self.assertIsNone(self.job.fits_now((31, {"SSD_TOTAL_GB": 20}, {})))
+        self.assertIn("--machine c3d-standard-8", self.job.advice(False, "c3d-standard-8", {"plenty": True}))
+        self.assertIn("both are full", self.job.advice(False, None, {"plenty": True}))
+
+    def test_a_run_waits_for_room_in_the_quota_without_asking_again_and_again(self):
+        job, asked, said = self.job, [], []
+        refusal = "Quota 'C3_CPUS' exceeded.  Limit: 24.0 in region x."
+        answers = [subprocess.CompletedProcess([], 1, "", refusal), subprocess.CompletedProcess([], 0, "made", "")]
+        rooms = iter([2, 2, 2, 24])         # said once, then looked at until there is room
+        with tempfile.TemporaryDirectory() as folder, open(Path(folder) / "log", "wb") as log:
+            meta = {"id": "r", "bucket": "b", "machine": "c3-standard-8", "spot": True}
+            with mock.patch.multiple(job, storage=lambda: {"JOB_BUCKET_ACCOUNT": "a"}, project=lambda: "p", gce_zones=lambda: ["x-a"], ALLOCATE_COOLDOWN=0,
+                                     ALLOCATE_ATTEMPTS=1, gce_free=lambda: (31, {"C3_CPUS": next(rooms)}, {})), \
+                 mock.patch.object(job.subprocess, "run", lambda *a, **k: asked.append(a) or answers.pop(0)):
+                run = job.Gce(meta, Path(folder), log)
+                run.say = said.append
+                run.create()
+                self.assertEqual((run.zone, len(asked), len(said)), ("x-a", 2, 1))
+                self.assertIn("waiting for room in the quota", said[0])
+                answers.append(subprocess.CompletedProcess([], 1, "", refusal))
+                with self.assertRaises(job.AllocationRefused) as never:         # 44 CPUs never fit in 24
+                    job.Gce(dict(meta, machine="c3-standard-44"), Path(folder), log).create()
+                self.assertIn("can never hold", str(never.exception))
 
     def test_colab_machines_become_the_cli_options(self):
         self.assertEqual(self.job.colab_flags("cpu"), [])

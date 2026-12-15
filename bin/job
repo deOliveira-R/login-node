@@ -225,6 +225,10 @@ ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then 
 CROWDED_RECHECK = int(os.environ.get("JOB_CROWDED_RECHECK", 600))        # seconds before asking again while our own sessions fill the account
 # After `colab exec` has lost its connection, in seconds:
 COLAB_SLOTS = int(os.environ.get("JOB_COLAB_SLOTS", 3))                  # sessions Colab lets this account have at once (measured 2026-12-14)
+GCE_SLOTS = 8                                                            # as modules/pueue.sh; the CPU quota is the bound that matters
+GCE_QUOTA_HOURS = float(os.environ.get("JOB_GCE_QUOTA_HOURS", 12))       # how long a run waits for other machines to leave it room
+# 8 CPUs, the cheapest spot first among those that are one CPU model; the last ones when quota leaves nothing else.
+GCE_CHOICES = ("c3-standard-8", "c3d-standard-8", "n2d-standard-8", "e2-standard-8", "c3-standard-4", "c3d-standard-4", "e2-standard-4")
 EXEC_ATTEMPTS = 3                                                        # times the runner is sent, when it had not begun
 LOST_GRACE = float(os.environ.get("JOB_LOST_GRACE", 30))                 # an exec that said so and has not ended by then hangs
 START_GRACE = float(os.environ.get("JOB_START_GRACE", 120))              # no sign of life by then: the runner never began
@@ -665,7 +669,7 @@ class Colab:
         for name in files:
             (live / name).parent.mkdir(parents=True, exist_ok=True)
             missed += not Colab.peek(run_id, "/out/" + name, live / name)
-        return f"files as they are now; a file being written may be cut" + (f"; {missed} could not be read" if missed else "")
+        return "files as they are now; a file being written may be cut" + (f"; {missed} could not be read" if missed else "")
 
 # Compute Engine: the node speaks to Google's services as its own account.
 
@@ -896,20 +900,43 @@ class Gce:
                    "--metadata", f"job-id={meta['id']},job-bucket={self.bucket},job-files={' '.join(self.files)}",
                    "--metadata-from-file", f"startup-script={STARTUP},job-spec={self.run / 'meta.json'},job-runner={RUNNER}"]
         self.attempted = True
-        for attempt in range(1, ALLOCATE_ATTEMPTS + 1):
+        attempt, began, told = 0, time.monotonic(), 0.0
+        while attempt < ALLOCATE_ATTEMPTS:
+            attempt, full = attempt + 1, False
             for zone in gce_zones():
                 done = subprocess.run([*command, "--zone", zone], capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
-                self.log.write((done.stdout + done.stderr).encode())
-                self.log.flush()
+                full = done.returncode != 0 and "quota" in done.stderr.lower()
+                if not full:
+                    self.log.write((done.stdout + done.stderr).encode())
+                    self.log.flush()
                 if done.returncode == 0 or "already exists" in done.stderr:
                     self.zone = zone
                     (self.run / "instance").write_text(json.dumps({"name": self.name, "zone": zone, "machine": meta["machine"]}) + "\n")
                     return
-                if "quota" in done.stderr.lower():      # others' machines are in the way: they end, so wait and ask again
+                if full:
                     break
                 if not any(sign in done.stderr for sign in ("ZONE_RESOURCE_POOL_EXHAUSTED", "does not have enough resources", "does not exist in zone",
                                                             "not available in", "UNSUPPORTED_OPERATION")):
                     raise AllocationRefused("Compute Engine refused the machine: " + done.stderr.strip()[-400:])
+            if full:        # others' machines are in the way. They end: that is a line to stand in, not a refusal to count
+                limit, size = re.search(r"limit\s*=\s*([\d.]+)|Limit: ([\d.]+)", done.stderr), re.search(r"-(\d+)$", meta["machine"])
+                allowed = float(limit[1] or limit[2]) if limit else None
+                if allowed is not None and (allowed < 1 or ("cpu" in done.stderr.lower() and size and int(size[1]) > allowed)):
+                    raise AllocationRefused(f"the project's quota can never hold a {meta['machine']}: " + " ".join(done.stderr.split())[-300:])
+                if time.monotonic() - began > GCE_QUOTA_HOURS * 3600:
+                    raise AllocationRefused(f"the project's quota left no room for a {meta['machine']} in {GCE_QUOTA_HOURS:g} hours")
+                if not told or time.monotonic() - told > 600:
+                    told = time.monotonic()
+                    self.say(f"waiting for room in the quota, which other machines fill now ({cpus_left(meta['machine'])} CPUs free for a {meta['machine']}); `job where` names one that would start")
+                attempt -= 1
+                # Look at the quota until there is room, and only then ask again: Google counts the CPUs of a
+                # request while it refuses it, so runs that keep asking take the room from those that would fit.
+                while time.monotonic() - began <= GCE_QUOTA_HOURS * 3600:
+                    time.sleep(ALLOCATE_COOLDOWN)
+                    quotas = gce_free()
+                    if not size or not quotas[1] or int(size[1]) <= cpus_left(meta["machine"], quotas):
+                        break
+                continue
             if attempt < ALLOCATE_ATTEMPTS:
                 self.say(f"no machine (attempt {attempt} of {ALLOCATE_ATTEMPTS}); asking again in {ALLOCATE_COOLDOWN} s")
                 time.sleep(ALLOCATE_COOLDOWN)
@@ -1120,11 +1147,13 @@ def choose_backend(options, runs: int) -> str:
     started, waiting = queue_of("colab")
     free, why, known = 0 if waiting else max(0, COLAB_SLOTS - len(started)), "", credit()
     if free < runs and storage().get("JOB_BUCKET_ACCOUNT") and known and known["plenty"]:
-        shape, cpus = prices().get("shapes", {}).get(gce), gce_free()[0]
-        if shape and cpus >= shape[0]:
+        quotas, slots = gce_free(), [len(tasks) for tasks in queue_of("gce")]
+        cpus = quotas[0]
+        gce = fits_now(quotas, (options.machine,) if gce == options.machine else GCE_CHOICES) if not slots[1] and slots[0] < GCE_SLOTS else None
+        if gce:
             options.backend, options.machine, options.high_mem = "gce", gce, False
             return f"on Compute Engine ({gce}): Colab has {free} free slots for {runs} runs, {cpus} CPUs are free there"
-        why = f"; Compute Engine has only {cpus} CPUs free"
+        why = f"; Compute Engine has no room now ({cpus} CPUs free)"
     options.backend, options.machine, options.high_mem, options.on_demand, options.disk = "colab", colab, colab.endswith("-highmem"), False, None
     return f"on Colab ({colab}): {free} free slots for {runs} runs" + ("" if free >= runs else why or "; Compute Engine credit is scarce or not known")
 
@@ -1136,7 +1165,8 @@ def most_it_costs(meta: dict, runs: int) -> str | None:
         return None
     hours = (meta["time_cap_minutes"] + GUARD_MINUTES + GCE_BOOT_MINUTES) / 60 if meta.get("time_cap_minutes") else GCE_MAX_HOURS
     return (f"{meta['machine']} {'spot' if meta['spot'] else 'on demand'}: ${hourly:.2f} an hour" + (f" x {runs} runs" if runs > 1 else "")
-            + f", at most ${hourly * hours * runs:.2f}" + ("" if meta.get("time_cap_minutes") else f" (no --time-cap: {GCE_MAX_HOURS:g} h)"))
+            + f", at most ${hourly * hours * runs:.2f}" + ("" if meta.get("time_cap_minutes") else f" (no --time-cap: {GCE_MAX_HOURS:g} h)")
+            + ("; a spot machine can be taken back at any moment: --retry runs the job again, --on-demand avoids it" if meta["spot"] and not meta.get("retry") else ""))
 
 
 def submit(options) -> None:
@@ -1649,6 +1679,19 @@ def gce_free() -> tuple[int, dict, dict]:
     return int(min(regional.get("CPUS", 0), everywhere.get("CPUS_ALL_REGIONS", regional.get("CPUS", 0)))), regional, everywhere
 
 
+def cpus_left(machine: str, quotas: tuple[int, dict, dict] | None = None) -> int:
+    """CPUs a machine of this kind could still get: the project's, and its own family's where that has a quota."""
+    free, regional, _ = quotas or gce_free()
+    return int(min(free, regional.get(machine.split("-")[0].upper() + "_CPUS", free)))
+
+
+def fits_now(quotas: tuple[int, dict, dict], choices=GCE_CHOICES) -> str | None:
+    """The first of these machines that the quota has room for, its disk included."""
+    if quotas[1].get("SSD_TOTAL_GB", 50) < 50:
+        return None
+    return next((machine for machine in choices if int(machine.rsplit("-", 1)[1]) <= cpus_left(machine, quotas)), None)
+
+
 def queue_of(group: str) -> tuple[list[dict], list[dict]]:
     """The group's tasks that have been started and those that wait, in the order they will start: run id, minutes since."""
     started, waiting = [], []
@@ -1730,7 +1773,9 @@ def where(options) -> None:
     configured = bool(storage().get("JOB_BUCKET_ACCOUNT"))
     if configured:
         free, regional, _ = gce_free()
-        facts["gce"].update(cpus_free=free, c3_free=int(min(free, regional.get("C3_CPUS", free))), credit=credit())
+        room = len(facts["gce"]["started"]) < GCE_SLOTS and not facts["gce"]["waiting"]
+        facts["gce"].update(slots=GCE_SLOTS, cpus_free=free, c3_free=int(min(free, regional.get("C3_CPUS", free))), credit=credit(),
+                            starts_now=fits_now((free, regional, {})) if room else None)
     if options.json:
         print(json.dumps(facts, indent=1))
         return
@@ -1742,24 +1787,24 @@ def where(options) -> None:
     if not configured:
         print("gce    not configured on this node")
         return
-    print(f"gce    {len(gce['started'])} running, {len(gce['waiting'])} in line; {gce['cpus_free']} CPUs free ({gce['c3_free']} of them c3); {credit_line(gce['credit'])}")
+    print(f"gce    {len(gce['started'])} of {GCE_SLOTS} slots busy, {len(gce['waiting'])} in line; {gce['cpus_free']} CPUs free ({gce['c3_free']} of them c3); {credit_line(gce['credit'])}")
     for run_id in gce["started"]:
         print("         " + doing(run_id))
-    prices_now = [f"{name} ${cost:.2f}" for name in ("c3-standard-4", "c3-standard-8", "c3-highcpu-22") if (cost := dollars_an_hour(name))]
+    prices_now = [f"{name} ${cost:.2f}" for name in ("c3-standard-4", "c3-standard-8", "c3-highcpu-22", "c3d-standard-8", "e2-standard-8") if (cost := dollars_an_hour(name))]
     if prices_now:
         print("       spot, an hour: " + ", ".join(prices_now) + "  (all: `job machines`)")
     print("       a job starts about 15 s after its turn comes on Colab, about 70 s on Compute Engine")
-    print("now:   " + advice(colab["free"] > 0, gce["cpus_free"], gce["credit"]))
+    print("now:   " + advice(colab["free"] > 0, gce["starts_now"], gce["credit"]))
 
 
-def advice(colab_free: bool, cpus_free: int, known: dict | None) -> str:
+def advice(colab_free: bool, machine: str | None, known: dict | None) -> str:
     plenty = bool(known and known["plenty"])
+    there = f"--backend gce --machine {machine} --retry"
     if colab_free:
-        return "Colab starts at once (--backend colab)" + ("; Compute Engine too (--backend gce --machine c3-standard-8)" if plenty and cpus_free >= 8 else "")
-    if cpus_free >= 4:
-        machine = "c3-standard-8" if cpus_free >= 8 else "c3-standard-4"
-        return (f"Colab is full; Compute Engine starts at once: --backend gce --machine {machine}" if plenty
-                else f"Colab is full: wait in its line, or if it is urgent pay for --backend gce --machine {machine}")
+        return "Colab starts at once (--backend colab)" + (f"; Compute Engine too ({there})" if plenty and machine else "")
+    if machine:
+        return (f"Colab is full; Compute Engine starts at once: {there}" if plenty
+                else f"Colab is full: wait in its line, or if it is urgent pay for {there}")
     return "both are full: the job waits in line"
 
 
@@ -1767,16 +1812,23 @@ def place_in_line(run_id: str, backend: str) -> str | None:
     """After a submission, for whoever sent it: does the run start now, and if not, would the other backend?"""
     started, waiting = queue_of(backend)
     ids = [task["id"] for task in waiting]
-    slots = COLAB_SLOTS if backend == "colab" else GCE_PARALLEL
+    slots = COLAB_SLOTS if backend == "colab" else GCE_SLOTS
     busy = len([task for task in started if task["id"] != run_id])
     ahead = (ids.index(run_id) if run_id in ids else 0) + max(0, busy - slots + 1)
+    if not ahead and backend == "gce":
+        quotas, machine = gce_free(), json.loads((RUNS / run_id / "meta.json").read_text())["machine"]
+        size = re.search(r"-(\d+)$", machine)
+        if size and int(size[1]) > cpus_left(machine, quotas):
+            other = fits_now(quotas)
+            return (f"it waits for room in the quota: {cpus_left(machine, quotas)} CPUs are free for a {machine}"
+                    + (f". A {other} would start now: `job cancel {{}}` and submit with --machine {other}" if other else ""))
     if not ahead:
         return None
     line = f"{ahead} in line before it on {backend} ({min(busy, slots)} of {slots} slots busy)"
     if backend == "colab" and storage().get("JOB_BUCKET_ACCOUNT"):
-        free = gce_free()[0]
-        if free >= 4:
-            line += f". Compute Engine has {free} CPUs free now; {credit_line(credit())}. To move it: `job cancel {{}}` and submit with --backend gce (`job where`)"
+        other, (there, behind) = fits_now(gce_free()), queue_of("gce")
+        if other and len(there) < GCE_SLOTS and not behind:
+            line += f". Compute Engine would start it now; {credit_line(credit())}. To move it: `job cancel {{}}` and submit with --backend gce --machine {other} --retry"
     elif backend == "gce":
         others, queued = queue_of("colab")
         if not queued and len(others) < COLAB_SLOTS:
