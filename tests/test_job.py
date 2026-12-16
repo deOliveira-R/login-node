@@ -718,6 +718,29 @@ class Machines(unittest.TestCase):
                     job.Gce(dict(meta, machine="c3-standard-44"), Path(folder), log).create()
                 self.assertIn("can never hold", str(never.exception))
 
+    def test_a_machine_that_could_not_be_prepared_is_replaced_within_the_run(self):
+        job = self.job
+        for bad, made in ((1, 2), (9, 3)):
+            machines, deleted, present = [], [], set()
+            with tempfile.TemporaryDirectory() as folder, open(Path(folder) / "log", "wb") as log:
+                run = job.Gce({"id": "r", "bucket": "b", "machine": "e2-standard-2"}, Path(folder), log)
+
+                def create():
+                    machines.append(1)
+                    (Path(folder) / "instance").write_text("{}")
+                    present.update({"runs/r/vm/done"} | ({"runs/r/vm/unprepared"} if len(machines) <= bad else set()))
+                run.create, run.follow = create, lambda limit: 0
+                with mock.patch.multiple(job, instance_delete=lambda *a: deleted.append(1) or True, bucket_url=lambda bucket, name: name,
+                                         bucket_names=lambda bucket, prefix: sorted(name for name in present if name.startswith(prefix)),
+                                         cloud=lambda method, name: present.discard(name)):
+                    if made == 2:
+                        self.assertEqual(run.execute(None), 0)
+                        self.assertEqual(present, {"runs/r/vm/done"})       # what the first one left is gone
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "never began"):
+                            run.execute(None)
+            self.assertEqual((len(machines), len(deleted)), (made, min(bad, made)))
+
     def test_colab_machines_become_the_cli_options(self):
         self.assertEqual(self.job.colab_flags("cpu"), [])
         self.assertEqual(self.job.colab_flags("cpu-highmem"), ["--high-mem"])
@@ -742,6 +765,44 @@ class Machines(unittest.TestCase):
                 done = subprocess.run([sys.executable, str(JOB), "submit", *arguments, "--", "true"], env=environment, capture_output=True, text=True)
                 self.assertNotEqual(done.returncode, 0, arguments)
                 self.assertIn("job submit:", done.stderr)
+
+
+class Preparation(unittest.TestCase):
+    """lib/gce-startup.sh: the part that prepares a machine, run with stand-ins for what it calls."""
+
+    def prepare(self, stalls: int, uv: bool = True) -> tuple[str, list[str]]:
+        text = (REPO / "lib" / "gce-startup.sh").read_text()
+        part = text[text.index('  steps=""'):text.index('  echo "[job] prepared:')]
+        with tempfile.TemporaryDirectory() as folder:
+            part = part.replace("/var/log/job-prepare.log", folder + "/prepare.log")
+            stubs = f"""set -u
+            updates=none; fuser() {{ :; }}; ps() {{ :; }}; systemctl() {{ :; }}; dpkg() {{ :; }}; sed() {{ :; }}; sleep() {{ :; }}
+            curl() {{ echo "echo installer"; }}
+            uv() {{ {'true' if uv else 'false'}; }}
+            timeout() {{
+              case "$*" in
+                *--download-only*) echo "$1" >> {folder}/limits; [ "$(wc -l < {folder}/limits)" -gt {stalls} ];;
+                *) true;;
+              esac
+            }}
+            """
+            done = subprocess.run(["bash", "-c", stubs + part + '\necho "prepared=$prepared steps:$steps"'], capture_output=True, text=True)
+            limits = Path(folder, "limits")
+            return done.stdout + done.stderr, limits.read_text().split() if limits.exists() else []
+
+    def test_a_slow_mirror_is_given_more_time_at_each_attempt(self):
+        said, limits = self.prepare(stalls=2)
+        self.assertIn("prepared=yes", said)
+        self.assertEqual(limits, ["25", "90", "400"])
+        self.assertLess(said.index(" uv "), said.index(" package lists "))       # uv does not wait for the packages
+
+    def test_a_machine_that_was_not_prepared_runs_nothing(self):
+        for case in (dict(stalls=9), dict(stalls=0, uv=False)):
+            said, _ = self.prepare(**case)
+            self.assertIn("prepared= ", said)
+            self.assertIn("nothing was run on it", said)
+        script = (REPO / "lib" / "gce-startup.sh").read_text()
+        self.assertRegex(script, r'if \[ "\$prepared" \]; then\n  JOB_ROOT=\$ROOT python3 /content/job_runner.py')
 
 
 class Client(unittest.TestCase):
@@ -794,6 +855,16 @@ class Client(unittest.TestCase):
                 self.client.with_profiles(["--profile", "bad"])
         finally:
             os.chdir(before)
+
+    def test_a_loop_around_the_command_keeps_its_input(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "ssh").write_text("#!/bin/sh\ncat > /dev/null\necho asked\n")       # as ssh does, it reads all it is given
+        (tools / "ssh").chmod(0o755)
+        environment = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", JOB_NODE="u@h")
+        loop = f'while read -r line; do {sys.executable} {CLIENT} status "$line"; done'
+        done = subprocess.run(["bash", "-c", loop], input="a\nb\nc\n", env=environment, capture_output=True, text=True)
+        self.assertEqual(done.stdout.split(), ["asked"] * 3, done.stderr)
 
     def test_untracked_links_to_outside_the_tree_stay_behind(self):
         work = self.root / "linked"

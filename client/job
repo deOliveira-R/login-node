@@ -69,7 +69,8 @@ def node() -> str:
 
 def ssh(command: str, capture: bool = False, tty: bool = False) -> subprocess.CompletedProcess:
     owner = f"export JOB_OWNER={shlex.quote(os.environ['JOB_OWNER'])}; " if os.environ.get("JOB_OWNER") else ""    # who is asking
-    return subprocess.run(["ssh", *(["-t"] if tty else []), node(), REMOTE + owner + command], capture_output=capture, text=True)
+    return subprocess.run(["ssh", *(["-t"] if tty else []), node(), REMOTE + owner + command], capture_output=capture, text=True,
+                          stdin=None if tty else subprocess.DEVNULL)       # else ssh swallows the input of a loop around `job`
 
 
 def git(tree: Path, *arguments: str, environment: dict | None = None, binary: bool = False):
@@ -180,7 +181,7 @@ def submit(arguments: list[str]) -> int:
         if not stay and not bring:
             return ssh(COMMAND + " submit " + shlex.join(words)).returncode
         owner = f"export JOB_OWNER={shlex.quote(os.environ['JOB_OWNER'])}; " if os.environ.get("JOB_OWNER") else ""
-        done = subprocess.run(["ssh", node(), REMOTE + owner + COMMAND + " submit " + shlex.join(words)], stdout=subprocess.PIPE, text=True)
+        done = subprocess.run(["ssh", node(), REMOTE + owner + COMMAND + " submit " + shlex.join(words)], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
         sys.stdout.write(done.stdout)
         sys.stdout.flush()
         if done.returncode != 0:
@@ -235,7 +236,7 @@ def submit(arguments: list[str]) -> int:
             sys.exit("job: could not make a folder on the node: " + made.stderr.strip())
         incoming = made.stdout.strip()
         try:
-            if subprocess.run(["scp", "-q", *(str(file) for _, file in local), f"{node()}:{incoming}/"]).returncode != 0:
+            if subprocess.run(["scp", "-q", *(str(file) for _, file in local), f"{node()}:{incoming}/"], stdin=subprocess.DEVNULL).returncode != 0:
                 sys.exit("job: copying files to the node failed")
             for index, file in local:
                 kept[index] = f"{incoming}/{file.name}"
@@ -253,7 +254,7 @@ def data_put(arguments: list[str]) -> int:
         sys.exit("job: could not make a folder on the node: " + made.stderr.strip())
     incoming = made.stdout.strip()
     try:
-        if subprocess.run(["rsync", "-a", str(Path(arguments[1]).resolve()) + "/", f"{node()}:{incoming}/"]).returncode != 0:
+        if subprocess.run(["rsync", "-a", str(Path(arguments[1]).resolve()) + "/", f"{node()}:{incoming}/"], stdin=subprocess.DEVNULL).returncode != 0:
             sys.exit("job: copying the directory to the node failed")
         return ssh(COMMAND + " data put " + shlex.join([arguments[0], incoming])).returncode
     finally:
@@ -274,7 +275,7 @@ def fetch(arguments: list[str]) -> int:
         target.mkdir(parents=True, exist_ok=True)
         code |= subprocess.run(["rsync", "-a", *(word for name in ("/upload.*", "/patch", "/meta.json", "/pueue-task", "/pid", "/token", "/instance", "/live",
                                                                   "/peek", "/root", "/root.*") if "/out/" not in "/" + place for word in ("--exclude", name)),
-                                f"{node()}:{source}", str(target) + "/"]).returncode
+                                f"{node()}:{source}", str(target) + "/"], stdin=subprocess.DEVNULL).returncode
         folders.append(destination / place.rstrip("/"))
     for folder in folders:
         print(folder)
@@ -288,7 +289,7 @@ def wait(arguments: list[str]) -> int:
     rest = arguments[:index] + arguments[index + 1 + len(destination):]
     if not rest or (rest[0].startswith("-")):
         sys.exit("job wait: give the ID first: job wait ID --fetch [DEST]")
-    done = subprocess.run(["ssh", node(), REMOTE + COMMAND + " wait " + shlex.join(rest)], stdout=subprocess.PIPE, text=True)
+    done = subprocess.run(["ssh", node(), REMOTE + COMMAND + " wait " + shlex.join(rest)], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
     sys.stdout.write(done.stdout)
     sys.stdout.flush()
     try:

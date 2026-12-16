@@ -217,6 +217,7 @@ INSTANCE_PREFIX = "job-"
 GCE_IMAGE = ("ubuntu-2404-lts-amd64", "ubuntu-os-cloud")     # the release Colab runtimes run
 GCE_POLL = 20                               # seconds between two looks at a machine's report in the bucket
 GCE_MAX_HOURS = float(os.environ.get("JOB_GCE_MAX_HOURS", 12))  # a machine without a time cap is deleted by Google after this
+GCE_MACHINES = 3                            # made for one run, one after the other, when one cannot be prepared
 GCE_BOOT_MINUTES = 10                       # allowance for boot and preparation, on top of a time cap
 GCE_CHECKPOINT = 2                          # minutes; a spot machine can go at any moment, so its output is always checkpointed
 CHUNK = 64 << 20                            # as in lib/job_runner.py: the cache is moved in pieces
@@ -960,7 +961,22 @@ class Gce:
         return bool(bucket_names(self.bucket, self.prefix + "/vm/done"))
 
     def execute(self, limit: float | None) -> int:
-        self.create()
+        for number in range(1, GCE_MACHINES + 1):
+            self.create()
+            code = self.follow(limit)
+            if not bucket_names(self.bucket, self.prefix + "/vm/unprepared"):
+                return code
+            # Nothing of the job has run, so another machine is safe to try, asked for or not; and the run keeps its turn.
+            self.say(f"machine {number} of at most {GCE_MACHINES} could not be prepared and ran nothing" + ("; making another" if number < GCE_MACHINES else ""))
+            if not instance_delete(self.name, self.zone, self.log):
+                break
+            for name in bucket_names(self.bucket, self.prefix + "/vm/"):
+                cloud("DELETE", bucket_url(self.bucket, name))
+            (self.run / "instance").unlink(missing_ok=True)
+        raise RuntimeError("no machine could be prepared for this run: its setup and command never began (see the log)")
+
+    def follow(self, limit: float | None) -> int:
+        """Until the machine has reported (0) or is lost (1)."""
         began, offset, unknown = time.monotonic(), 0, 0
         while True:
             time.sleep(GCE_POLL)
@@ -1757,7 +1773,11 @@ def where(options) -> None:
             meta = json.loads((RUNS / run_id / "meta.json").read_text())
         except (OSError, ValueError):
             return run_id
-        since = f", {(time.time() - (RUNS / run_id / 'pid').stat().st_mtime) / 60:.0f} min" if (RUNS / run_id / "pid").exists() else ""
+        # The time cap counts from when there is a machine, not from when the run began to wait for one.
+        machine = RUNS / run_id / ("instance" if meta["backend"] == "gce" else "pid")
+        if not machine.exists():
+            return f"{run_id} ({state.get('owner') or 'no owner'}, {machine_of(meta)}, no machine yet)"
+        since = f", {(time.time() - machine.stat().st_mtime) / 60:.0f} min"
         cap = f" of at most {meta['time_cap_minutes']:g}" if meta.get("time_cap_minutes") else ", no cap"
         return f"{run_id} ({state.get('owner') or 'no owner'}, {machine_of(meta)}{since}{cap})"
 
