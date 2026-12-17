@@ -6,7 +6,7 @@
                [--cache KEY --cache-path PATH... [--cache-save]]...
                [--data NAME:PATH]... [--data-save NAME:PATH]...
                [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
-               [--array N [--pack K]] [--retry]
+               [--array N [--pack K [--workers M [--task-memory GB]]]] [--retry]
                [--backend colab|gce|any|local] [--machine NAME] [--on-demand] [--disk GB]
                (-- COMMAND... | --script FILE [-- ARGUMENTS...])
                (as options of one job; a workstation's `job` also has --profile)
@@ -120,6 +120,23 @@ task has its own exit code: the array's verdict and `job status ID` name tasks
 A runtime's CPUs may be threads of half as many cores (result.json says):
 K tasks on K threads each run slower than alone.
 
+`--array N --pack K --workers M` is for tasks of unequal length: M runtimes
+(the runs ID-w1 to ID-wM) take the N tasks from one list, K at a time each. A
+free place takes the next task nobody has, so no runtime waits for the longest
+task of a fixed group; it ends when the list is empty and its own tasks are
+done. Tasks are taken in their order: number the longest first. Folders, logs,
+$JOB_TASK and the verdict are as with --pack.
+  - --time-cap is then the cap of one task. A runtime lives for 12 hours (or
+    1.5 caps) and begins no task that could outlast it; if tasks are left then,
+    a new run (ID-wM-s1) takes its place at the end of the line.
+  - A task whose runtime is lost goes back on the list, without --retry, so a
+    task may run more than once: it must bear that. What had ended is kept.
+    After three lost runtimes a task is given up.
+  - --task-memory GB says what one task may need: no task is begun unless that
+    much is free beside what the running ones may still grow to. Without it the
+    last tenth of the memory is kept free. A task killed for want of memory
+    beside others runs once more, alone, when its runtime has nothing else to do.
+
 `--retry` queues the job once more (as ID-r1) if it fails for a reason that is
 not its own: the runtime or a transfer was lost. A failing command, a time cap
 and a refused allocation are never retried.
@@ -192,13 +209,15 @@ A run lives in ~/jobs/runs/ID/ (meta.json, log, result.json, out/). Every state
 change is one JSON line appended to ~/jobs/events.jsonl, so "something
 happened" has one place to look: `job watch` is `tail -F` on that file.
 
-Runs are queued through pueue (groups "colab" and "gce" cap how many runtimes
-of each kind are open at once). On Colab a run owns one session for its whole life: create, execute,
+Runs are queued through pueue. The group "colab" caps how many runtimes are open
+at once. Compute Engine runs wait stashed, in the order they came, and each is
+started when the CPU quota has room for its machine; a smaller one may go before
+one that does not fit, for four hours at most. On Colab a run owns one session for its whole life: create, execute,
 download the results, stop. The stop is in a `finally`, cancel goes through the
 same path, and a sweep after every run stops any session of ours left without
 an owner. The exit code recorded is the command's own.
 """
-import argparse, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
+import argparse, concurrent.futures, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -226,8 +245,13 @@ ALLOCATE_ATTEMPTS = int(os.environ.get("JOB_ALLOCATE_ATTEMPTS", 30))     # then 
 CROWDED_RECHECK = int(os.environ.get("JOB_CROWDED_RECHECK", 600))        # seconds before asking again while our own sessions fill the account
 # After `colab exec` has lost its connection, in seconds:
 COLAB_SLOTS = int(os.environ.get("JOB_COLAB_SLOTS", 3))                  # sessions Colab lets this account have at once (measured 2026-12-14)
-GCE_SLOTS = 8                                                            # as modules/pueue.sh; the CPU quota is the bound that matters
-GCE_QUOTA_HOURS = float(os.environ.get("JOB_GCE_QUOTA_HOURS", 12))       # how long a run waits for other machines to leave it room
+GCE_QUOTA_HOURS = float(os.environ.get("JOB_GCE_QUOTA_HOURS", 12))       # how long a run whose turn has come waits, should Google still refuse it
+GCE_GROUP = os.environ.get("JOB_GCE_GROUP", "gce")                       # the queue's group for them; another one to try this tool beside the installed one
+GCE_RESERVED = 600                                                       # seconds for which a run that was started and has no machine yet keeps its CPUs
+GCE_PASS_HOURS = float(os.environ.get("JOB_GCE_PASS_HOURS", 4))          # so long may smaller jobs go before one that does not fit
+POOL_HOURS = 12                                                          # the life of a runtime of a shared queue; longer for a long time cap
+POOL_LOSSES = 3                                                          # runtimes a task may lose before it is given up
+POOL_FRUITLESS = 3                                                       # runtimes in a row, one for the other, that end without finishing a task
 # 8 CPUs, the cheapest spot first among those that are one CPU model; the last ones when quota leaves nothing else.
 GCE_CHOICES = ("c3-standard-8", "c3d-standard-8", "n2d-standard-8", "e2-standard-8", "c3-standard-4", "c3d-standard-4", "e2-standard-4")
 EXEC_ATTEMPTS = 3                                                        # times the runner is sent, when it had not begun
@@ -286,6 +310,10 @@ class AllocationRefused(RuntimeError):
     pass
 
 
+class NothingLeft(Exception):
+    """A run of a shared queue whose tasks were all taken before its turn came."""
+
+
 def emit(meta: dict, state: str, **more) -> None:
     """Append one event line (a single short write under O_APPEND is atomic) and keep it as the run's state."""
     run = RUNS / meta["id"]
@@ -328,6 +356,8 @@ def array_tasks(array: dict) -> dict[str, dict]:
     and a run that ended without a result gives its state to all of its tasks."""
     if not array.get("pack"):
         return {member: dict(state_of(member), run=member) for member in array["members"]}
+    if array.get("workers"):
+        return pool_tasks(array)
     tasks = {}
     for member in array["members"]:
         state, ended = state_of(member), {}
@@ -352,6 +382,33 @@ def array_tasks(array: dict) -> dict[str, dict]:
         for task in range(1, array.get("tasks", 0) + 1):            # whatever went wrong, no task is left out of the verdict
             tasks.setdefault(f"{array['id']}-t{task}", {"state": "failed", "note": "no run accounts for this task", "infrastructure": True})
     return tasks
+
+
+def pool_tasks(array: dict) -> dict[str, dict]:
+    """The same for a shared queue, where a task belongs to whichever run took it. How a task ended is in the result of
+    its run, or, when that run was lost, in what the node saved of it (pool.json). Of a run still going, its log tells."""
+    found: dict[int, dict] = {}
+    states = {member: state_of(member) for member in array["members"]}
+    for member, state in states.items():
+        if state.get("state") in TERMINAL:
+            for name in ("pool.json", "result.json"):
+                try:
+                    ended = json.loads((RUNS / member / name).read_text())
+                except (OSError, ValueError):
+                    continue
+                for task, own in ((ended.get("tasks") or {}) if name == "result.json" else ended).items():
+                    found[int(task)] = {"state": "finished" if own["exit_code"] == 0 else "failed", "run": member, **own}
+        elif (RUNS / member / "log").exists():
+            with open(RUNS / member / "log", errors="replace") as log:
+                for line in log:
+                    if line.startswith("[job] task ") and (said := re.match(r"\[job\] task (\d+): (?:began|exit (-?\d+) after ([\d.]+) s)", line)):
+                        found[int(said[1])] = ({"state": "started", "run": member} if said[2] is None else
+                                               {"state": "finished" if said[2] == "0" else "failed", "exit_code": int(said[2]), "seconds": float(said[3]), "run": member})
+    over = all(state.get("state") in TERMINAL for state in states.values())
+    why = next((state for state in reversed(states.values()) if state.get("state") == "failed" and (state.get("failed_stage") not in (None, "command") or state.get("note"))), {})
+    missing = ({"state": "submitted"} if not over else {"state": "cancelled"} if any(state["state"] == "cancelled" for state in states.values()) else
+               {"state": "failed", "note": "no runtime ran this task" + (f": {why.get('note') or 'they failed in stage ' + why['failed_stage']}" if why else ""), "infrastructure": not why.get("failed_stage")})
+    return {f"{array['id']}-t{task}": found.get(task) or dict(missing) for task in range(1, array["tasks"] + 1)}
 
 
 def array_settle(array_id: str) -> None:
@@ -380,6 +437,11 @@ def array_settle(array_id: str) -> None:
     with open(EVENTS, "a") as stream:
         stream.write(json.dumps(event) + "\n")
     (ARRAYS / (array_id + ".state.json")).write_text(json.dumps(event) + "\n")
+    if array.get("workers"):
+        try:
+            Pool(array_id, array.get("bucket")).clear()
+        except Exception:
+            pass                # some small objects stay behind
 
 
 def storage() -> dict:
@@ -724,9 +786,138 @@ def bucket_get(bucket: str, name: str, local: Path) -> bool:
     return found
 
 
+def bucket_listing(bucket: str, prefix: str) -> list[str] | None:
+    """The names that begin so, a page at a time; None if the bucket did not answer."""
+    found, page = [], ""
+    while True:
+        status, body = cloud("GET", f"https://storage.googleapis.com/storage/v1/b/{bucket}/o?prefix={urllib.parse.quote(prefix, safe='')}&fields=nextPageToken,items(name)"
+                             + (f"&pageToken={urllib.parse.quote(page, safe='')}" if page else ""))
+        if status != 200:
+            return None
+        answer = json.loads(body)
+        found += [item["name"] for item in answer.get("items", [])]
+        page = answer.get("nextPageToken")
+        if not page:
+            return found
+
+
 def bucket_names(bucket: str, prefix: str) -> list[str]:
-    status, body = cloud("GET", f"https://storage.googleapis.com/storage/v1/b/{bucket}/o?prefix={urllib.parse.quote(prefix, safe='')}&fields=items(name)")
-    return [item["name"] for item in json.loads(body).get("items", [])] if status == 200 else []
+    return bucket_listing(bucket, prefix) or []
+
+
+class Pool:
+    """The node's side of a shared queue: what its runtimes have written of it (see shell_pool in lib/job_runner.py)."""
+
+    def __init__(self, array_id: str, bucket: str | None):
+        self.bucket, self.prefix, self.folder = bucket, f"pools/{array_id}/", ARRAYS / (array_id + ".pool")
+
+    def names(self) -> list[str]:
+        if not self.bucket:
+            return [str(path.relative_to(self.folder)) for path in self.folder.rglob("*") if path.is_file()]
+        for attempt in range(6):        # an answer that did not come must not be taken for an empty queue
+            found = bucket_listing(self.bucket, self.prefix)
+            if found is not None:
+                return [name[len(self.prefix):] for name in found]
+            time.sleep(5 * attempt)
+        raise RuntimeError("the bucket does not say which tasks are left")
+
+    def get(self, name: str, local: Path) -> bool:
+        if self.bucket:
+            return bucket_get(self.bucket, self.prefix + name, local)
+        if (self.folder / name).is_file():
+            shutil.copyfile(self.folder / name, local)
+        return (self.folder / name).is_file()
+
+    def delete(self, name: str) -> None:
+        if not self.bucket:
+            (self.folder / name).unlink(missing_ok=True)
+        elif cloud("DELETE", bucket_url(self.bucket, self.prefix + name))[0] not in (200, 204, 404):
+            raise RuntimeError(f"{name} of the shared queue could not be given back")
+
+    def put(self, name: str, text: str, scratch: Path) -> None:
+        if not self.bucket:
+            (self.folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.folder / name).write_text(text)
+            return
+        scratch.write_text(text)
+        bucket_put(self.bucket, self.prefix + name, scratch)
+        scratch.unlink()
+
+    def clear(self) -> None:
+        if not self.bucket:
+            shutil.rmtree(self.folder, ignore_errors=True)
+            return
+        with concurrent.futures.ThreadPoolExecutor(8) as several:
+            list(several.map(lambda name: cloud("DELETE", bucket_url(self.bucket, self.prefix + name)), self.names()))
+
+
+def tasks_in(names: list[str], *kinds: str) -> set[int]:
+    return {int(name.split("/")[1].split(".")[0]) for name in names if name.split("/")[0] in kinds}
+
+
+def pool_open(meta: dict) -> set[int]:
+    """The tasks of a run's shared queue that no runtime has taken."""
+    return set(range(1, meta["pool"]["of"] + 1)) - tasks_in(Pool(meta["pool"]["array"], meta.get("bucket")).names(), "claim", "done")
+
+
+def pool_settle(meta: dict, directory: Path, state: str, more: dict) -> dict:
+    """After a run of a shared queue, its runtime gone and its last event not yet written: bring what it finished if it
+    could not bring that itself, give back what it had taken and not finished, and queue another run in its place if
+    tasks are left that it would have gone on with. Returns what the last event should say of it."""
+    pool, me, said = Pool(meta["pool"]["array"], meta.get("bucket")), meta["id"], {}
+    try:
+        own = {int(task) for task in json.loads((directory / "result.json").read_text()).get("tasks") or {}}
+        reported = True
+    except (OSError, ValueError):
+        own, reported = set(), False
+    names = pool.names()
+    finished, scratch = {int(name.split("/")[1].split(".")[0]) for name in names if name.startswith("done/") and name.split(".", 1)[1] == me}, directory / "pool.part"
+    saved = {}
+    for task in sorted(finished):
+        if task not in own and pool.get(f"done/{task}.{me}", scratch):
+            saved[str(task)] = json.loads(scratch.read_text())
+        folder = directory / "out" / f"t{task}"
+        if (not reported or not folder.is_dir()) and pool.get(f"out/{task}.tar.gz", scratch):
+            shutil.rmtree(folder, ignore_errors=True)       # an older state of it, from a checkpoint
+            folder.mkdir(parents=True)
+            with tarfile.open(scratch) as packed:
+                packed.extractall(folder, filter="data")
+        scratch.unlink(missing_ok=True)
+    with open(ARRAYS / (meta["array"]["id"] + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        array = array_of(meta["array"]["id"])
+        back, losses = [], array.setdefault("losses", {})
+        for task in sorted(tasks_in(names, "claim") - tasks_in(names, "done") - own):
+            if not pool.get(f"claim/{task}", scratch) or scratch.read_text() != me:
+                continue
+            if more.get("infrastructure") and state != "cancelled":
+                losses[str(task)] = losses.get(str(task), 0) + 1
+            if losses.get(str(task), 0) >= POOL_LOSSES:
+                saved[str(task)] = {"exit_code": None, "infrastructure": True, "note": f"given up: {POOL_LOSSES} runtimes were lost while they ran it"}
+                pool.put(f"done/{task}.{me}", json.dumps(saved[str(task)]), scratch)
+            else:
+                pool.delete(f"claim/{task}")
+                back.append(task)
+        scratch.unlink(missing_ok=True)
+        if saved:
+            (directory / "pool.json").write_text(json.dumps(saved, indent=1) + "\n")
+        if back:
+            said["given_back"] = back
+        said["tasks_done"] = len(own | finished)
+        left = set(range(1, meta["pool"]["of"] + 1)) - tasks_in(pool.names(), "claim", "done")
+        fruitless = 0 if own | finished else meta["pool"].get("fruitless", 0) + 1
+        goes_on = (state != "cancelled" and not array.get("cancelled") and not more.get("allocation_refused")
+                   and (more.get("infrastructure") or (reported and more.get("failed_stage") in (None, "command"))))
+        if left and goes_on and fruitless < POOL_FRUITLESS:
+            stem, number = meta["pool"].get("stem", me), meta["pool"].get("number", 0) + 1
+            again = dict(meta, id=f"{stem}-s{number}", pool=dict(meta["pool"], stem=stem, number=number, fruitless=fruitless))
+            create_run(again, shipped(meta, directory))
+            array["members"].append(again["id"])
+            said["continued_as"] = again["id"]
+        array_write(array)
+    if "continued_as" in said:
+        enqueue(again)
+    return said
 
 
 def project() -> str:
@@ -872,6 +1063,7 @@ class Gce:
 
     def __init__(self, meta: dict, run: Path, log):
         self.meta, self.run, self.log, self.bucket = meta, run, log, meta["bucket"]
+        self.made, self.held = None, 0.0        # when the machine it has now was made; seconds it has had machines
         self.name, self.zone, self.prefix, self.files, self.attempted = instance_name(meta["id"]), None, f"runs/{meta['id']}", [], False
 
     def say(self, line: str) -> None:
@@ -911,7 +1103,7 @@ class Gce:
                     self.log.write((done.stdout + done.stderr).encode())
                     self.log.flush()
                 if done.returncode == 0 or "already exists" in done.stderr:
-                    self.zone = zone
+                    self.zone, self.made = zone, time.monotonic()
                     (self.run / "instance").write_text(json.dumps({"name": self.name, "zone": zone, "machine": meta["machine"]}) + "\n")
                     return
                 if full:
@@ -957,6 +1149,9 @@ class Gce:
             return offset + len(body)
         return offset
 
+    def released(self) -> None:
+        self.held, self.made = self.held + (time.monotonic() - self.made if self.made else 0), None
+
     def reported(self) -> bool:
         return bool(bucket_names(self.bucket, self.prefix + "/vm/done"))
 
@@ -970,6 +1165,7 @@ class Gce:
             self.say(f"machine {number} of at most {GCE_MACHINES} could not be prepared and ran nothing" + ("; making another" if number < GCE_MACHINES else ""))
             if not instance_delete(self.name, self.zone, self.log):
                 break
+            self.released()
             for name in bucket_names(self.bucket, self.prefix + "/vm/"):
                 cloud("DELETE", bucket_url(self.bucket, name))
             (self.run / "instance").unlink(missing_ok=True)
@@ -1004,6 +1200,7 @@ class Gce:
     def stop(self) -> None:
         if self.attempted and not instance_delete(self.name, self.zone, self.log):
             self.say(f"the machine {self.name} could not be deleted; `job sweep` will try again, and Google deletes it at its maximum run time")
+        self.released()
         for name in bucket_names(self.bucket, self.prefix + "/in/") + bucket_names(self.bucket, self.prefix + "/vm/"):
             cloud("DELETE", bucket_url(self.bucket, name))
 
@@ -1108,10 +1305,68 @@ def create_run(meta: dict, files: dict[str, Path]) -> None:
 
 def enqueue(meta: dict) -> None:
     # Only the run id is on the queue's command line: the spec, with its environment, stays in the run folder.
-    group = os.environ.get("JOB_GROUP") or (meta["backend"] if meta["backend"] in ("colab", "gce") else "default")     # JOB_GROUP: for the tests
-    task = pueue("add", "--print-task-id", "--group", group, "--label", "job:" + meta["id"], "--",
+    group = os.environ.get("JOB_GROUP") or {"colab": "colab", "gce": GCE_GROUP}.get(meta["backend"], "default")     # JOB_GROUP: for the tests
+    task = pueue("add", "--print-task-id", *(["--stashed"] if group == GCE_GROUP else []), "--group", group, "--label", "job:" + meta["id"], "--",
                  shlex.join([sys.executable, str(HERE), "_run", meta["id"]])).strip()
     (RUNS / meta["id"] / "pueue-task").write_text(task + "\n")
+
+
+def cpus_of(machine: str) -> int:
+    size = re.search(r"-custom-(\d+)|-(\d+)(?=-|$)", machine)
+    return int(size[1] or size[2]) if size else 2           # e2-micro to e2-medium
+
+
+def dispatch(options=None) -> None:
+    """Start the Compute Engine runs whose turn it is. They wait in the queue stashed, holding nothing. In the order they
+    came, each one the quota has room for is started; one it has no room for is passed by those behind it that fit,
+    but not for longer than GCE_PASS_HOURS after the first did: then the room that comes free is kept for it.
+    Called when a run is submitted, cancelled or over, and every minute by a timer, for room that others leave."""
+    try:
+        with open(JOBS / "dispatch.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            tasks = [(number, (task.get("label") or "").removeprefix("job:"), task["status"] if isinstance(task["status"], str) else next(iter(task["status"])))
+                     for number, task in sorted(pueue_tasks().items(), key=lambda pair: int(pair[0])) if task["group"] == GCE_GROUP]
+            waiting = [(number, run_id) for number, run_id, state in tasks if state == "Stashed" and (RUNS / run_id / "meta.json").exists()]
+            if not waiting:
+                return
+            free, regional, _ = gce_free()
+            if not regional:
+                return                  # no answer: the next call may have one
+            room = {"": free, **regional}
+            limits = _cached.get("limits", {})
+
+            def wants(run_id: str) -> dict:
+                meta = json.loads((RUNS / run_id / "meta.json").read_text())
+                cpus, family = cpus_of(meta["machine"]), meta["machine"].split("-")[0].upper() + "_CPUS"
+                return {"": cpus, **({family: cpus} if family in room else {}), **({"SSD_TOTAL_GB": meta.get("disk_gb") or 50} if "SSD_TOTAL_GB" in room else {})}
+
+            def take(wanted: dict) -> None:
+                for key, amount in wanted.items():
+                    room[key] -= amount
+            for _, run_id, state in tasks:          # started, and Google does not count its machine yet
+                stamp = RUNS / run_id / "dispatched"
+                if state in ("Queued", "Running") and stamp.exists() and not (stamp.parent / "instance").exists() and time.time() - stamp.stat().st_mtime < GCE_RESERVED:
+                    take(wants(run_id))
+            passed = []
+            for number, run_id in waiting:
+                wanted = wants(run_id)
+                never = any(amount > limits.get(key, amount) for key, amount in wanted.items())      # let it start: it will say so and fail
+                if never or all(amount <= room[key] for key, amount in wanted.items()):
+                    (RUNS / run_id / "dispatched").touch()
+                    pueue("enqueue", number)
+                    if not never:
+                        take(wanted)
+                        for stamp in passed:
+                            if not stamp.exists():
+                                stamp.touch()
+                    continue
+                stamp = RUNS / run_id / "passed"
+                if stamp.exists() and time.time() - stamp.stat().st_mtime > GCE_PASS_HOURS * 3600:
+                    break
+                passed.append(stamp)
+    except Exception as error:          # whoever called has work of its own; the timer calls again
+        if options is not None:
+            sys.exit(f"job: the line for Compute Engine was not looked at: {error}")
 
 
 def shipped(meta: dict, run: Path) -> dict[str, Path]:
@@ -1163,9 +1418,9 @@ def choose_backend(options, runs: int) -> str:
     started, waiting = queue_of("colab")
     free, why, known = 0 if waiting else max(0, COLAB_SLOTS - len(started)), "", credit()
     if free < runs and storage().get("JOB_BUCKET_ACCOUNT") and known and known["plenty"]:
-        quotas, slots = gce_free(), [len(tasks) for tasks in queue_of("gce")]
+        quotas = gce_free()
         cpus = quotas[0]
-        gce = fits_now(quotas, (options.machine,) if gce == options.machine else GCE_CHOICES) if not slots[1] and slots[0] < GCE_SLOTS else None
+        gce = fits_now(quotas, (options.machine,) if gce == options.machine else GCE_CHOICES) if not held_back() else None
         if gce:
             options.backend, options.machine, options.high_mem = "gce", gce, False
             return f"on Compute Engine ({gce}): Colab has {free} free slots for {runs} runs, {cpus} CPUs are free there"
@@ -1179,6 +1434,9 @@ def most_it_costs(meta: dict, runs: int) -> str | None:
     hourly = dollars_an_hour(meta["machine"], meta["spot"], meta.get("disk_gb") or 50)
     if not hourly:
         return None
+    if meta.get("pool"):
+        return (f"{meta['machine']} {'spot' if meta['spot'] else 'on demand'}: ${hourly:.2f} an hour" + (f" x {runs} runtimes" if runs > 1 else "")
+                + ", for as long as tasks are left" + ("" if meta["pool"]["task_cap_minutes"] else f" (no --time-cap: a task may take up to {POOL_HOURS} h)"))
     hours = (meta["time_cap_minutes"] + GUARD_MINUTES + GCE_BOOT_MINUTES) / 60 if meta.get("time_cap_minutes") else GCE_MAX_HOURS
     return (f"{meta['machine']} {'spot' if meta['spot'] else 'on demand'}: ${hourly:.2f} an hour" + (f" x {runs} runs" if runs > 1 else "")
             + f", at most ${hourly * hours * runs:.2f}" + ("" if meta.get("time_cap_minutes") else f" (no --time-cap: {GCE_MAX_HOURS:g} h)")
@@ -1202,6 +1460,12 @@ def submit(options) -> None:
     if options.pack is not None and (options.array is None or options.pack < 1):
         sys.exit("job submit: --pack K goes with --array N: K tasks at a time on each runtime")
     packs = [list(range(first, min(first + (options.pack or 1), (options.array or 1) + 1))) for first in range(1, (options.array or 1) + 1, options.pack or 1)]
+    if options.workers is None and options.task_memory:
+        sys.exit("job submit: --task-memory goes with --workers")
+    if options.workers is not None:
+        if not options.pack or options.workers < 1:
+            sys.exit("job submit: --workers M goes with --array N --pack K: M runtimes take the N tasks from one list, K at a time each")
+        packs = packs[:options.workers]
     if options.array is not None and not (1 <= options.array <= 1024 and len(packs) <= 64):
         sys.exit("job submit: --array takes a number of tasks from 1 to 1024, on 64 runtimes at most (see --pack)")
     bucket = storage().get("JOB_BUCKET")
@@ -1213,6 +1477,8 @@ def submit(options) -> None:
             re.compile(options.require_cpu)
         except re.error as error:
             sys.exit(f"job submit: --require-cpu is not a pattern: {error}")
+    if options.workers and not bucket and options.backend != "local":
+        sys.exit("job submit: --workers needs the job bucket, and this node has none configured")
     chosen = None
     if options.backend == "any":
         chosen = choose_backend(options, len(packs))
@@ -1249,10 +1515,17 @@ def submit(options) -> None:
             "patch": bool(options.patch), "retry": options.retry}
     if options.backend == "gce":
         meta.update(spot=not options.on_demand, disk_gb=options.disk)
+    if options.workers:         # the cap is a task's; the runtime lives on and takes the next one
+        meta["time_cap_minutes"] = max(POOL_HOURS * 60, (options.time_cap or 0) * 1.5)
     ARRAYS.mkdir(exist_ok=True)
     for attempt in range(1, 100):       # two submissions of one name in one second: the folder decides who has the id
         run_id = stem if attempt == 1 else f"{stem}-{attempt}"
         members = [dict(meta, id=run_id)] if options.array is None else [
+            dict(meta, id=f"{run_id}-w{number}", array={"id": run_id, "tasks": options.array},
+                 pool={"array": run_id, "of": options.array, "at_once": options.pack, "task_cap_minutes": options.time_cap,
+                       "task_memory_mb": int(options.task_memory * 1024) if options.task_memory else None,
+                       "folder": None if bucket else str(ARRAYS / (run_id + ".pool"))})
+            for number in range(1, len(packs) + 1)] if options.workers else [
             dict(meta, id=f"{run_id}-p{number}", array={"id": run_id, "tasks": options.array}, pack={"array": run_id, "tasks": tasks, "of": options.array})
             for number, tasks in enumerate(packs, 1)] if options.pack else [
             dict(meta, id=f"{run_id}-t{task}", array={"id": run_id, "task": task, "tasks": options.array}) for task in range(1, options.array + 1)]
@@ -1265,14 +1538,18 @@ def submit(options) -> None:
         break
     else:
         sys.exit("job submit: no free run id")
+    if options.workers and not bucket:
+        (ARRAYS / (run_id + ".pool")).mkdir()
     if options.array is not None:       # the member list exists before any member is queued, so before any can end
         array_write({"id": run_id, "name": name, "owner": owner, "backend": options.backend, "tasks": options.array, "pack": options.pack,
-                     "members": [member["id"] for member in members]})
+                     **({"workers": len(packs), "bucket": bucket} if options.workers else {}), "members": [member["id"] for member in members]})
     for member in members[1:]:
         create_run(member, files)
     for member in members:
         enqueue(member)
     print(run_id, flush=True)
+    if options.backend == "gce":
+        dispatch()
     if options.backend != "local":
         try:        # on stderr: the id stays alone on stdout
             if chosen:
@@ -1321,6 +1598,8 @@ def run(options) -> None:
         backend = BACKENDS[meta["backend"]](meta, directory, log)
         try:
             emit(meta, "started")
+            if meta.get("pool") and not pool_open(meta):
+                raise NothingLeft()
             backend.start()
             backend.put(directory / "meta.json", ".spec.json")
             for name in meta["uploads"]:
@@ -1396,6 +1675,8 @@ def run(options) -> None:
             state = "finished" if code == 0 else "failed"
         except Cancelled:
             code, state = 130, "cancelled"
+        except NothingLeft:
+            code, state, more = 0, "finished", {"note": "every task was taken before its turn came; no runtime was made"}
         except subprocess.TimeoutExpired:
             code, more = 124, {"timed_out": True, "note": "stopped by the node: the runtime did not end at its time cap"}
         except AllocationRefused as error:      # infrastructure, but asking again at once would be hammering
@@ -1424,11 +1705,11 @@ def run(options) -> None:
             if meta["backend"] == "colab" and colab_rate(machine_of(meta)):
                 more["compute_units"] = round(seconds / 3600 * colab_rate(machine_of(meta)), 4)
             if meta["backend"] == "gce":
-                more.update(spot=meta.get("spot", True), machine_hours=round(seconds / 3600, 4))
+                more.update(spot=meta.get("spot", True), machine_hours=round(backend.held / 3600, 4))
                 try:        # at list price, for the time this run held its machine: what the billing report will say, nearly
                     hourly = dollars_an_hour(machine_of(meta), meta.get("spot", True), meta.get("disk_gb") or 50)
                     if hourly:
-                        more["dollars"] = round(seconds / 3600 * hourly, 4)
+                        more["dollars"] = round(backend.held / 3600 * hourly, 4)
                 except Exception:
                     pass
             shutil.rmtree(directory / "live", ignore_errors=True)       # what a fetch brought while it ran
@@ -1438,7 +1719,12 @@ def run(options) -> None:
                 pass
             # One more try, and only when the job asked for it and the failure was not the command's:
             # the runtime or a transfer was lost. Never after a refused allocation, never a second time.
-            if (meta.get("retry") and not meta.get("retry_of") and state == "failed"
+            if meta.get("pool"):
+                try:
+                    more.update(pool_settle(meta, directory, state, more))
+                except Exception as error:
+                    more["note"] = (more.get("note", "") + f"; the tasks it left were not given back: {error}").lstrip("; ")
+            elif (meta.get("retry") and not meta.get("retry_of") and state == "failed"
                     and more.get("infrastructure") and not more.get("allocation_refused")):
                 try:
                     more["retried_as"] = resubmit(meta)
@@ -1457,6 +1743,7 @@ def run(options) -> None:
                     sweep(gce=meta["backend"] == "gce")
                 except Exception:
                     pass
+                dispatch()
     sys.exit(code)
 
 
@@ -1503,6 +1790,8 @@ def cancel_run(run_id: str) -> None:
             time.sleep(2)
         else:
             pueue("kill", task, check=False)
+            if meta.get("pool"):
+                pool_settle(meta, run, "cancelled", {})
             emit(meta, "cancelled", exit_code=None, note="the run did not stop when asked and was killed")
         if meta["backend"] == "colab" and SESSION_PREFIX + run_id in colab_sessions():     # never trust, look
             subprocess.run(["colab", "stop", "--session", SESSION_PREFIX + run_id], timeout=120)
@@ -1527,8 +1816,14 @@ def cancel(options) -> None:
     live = [run_id for run_id in (array["members"] if array else [options.id]) if state_of(run_id).get("state") not in TERMINAL]
     if not live:
         sys.exit(f"{options.id} has already ended")
+    if array:
+        with open(ARRAYS / (array["id"] + ".lock"), "w") as lock:       # a shared queue then puts no new run in the place of one that ends
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            array_write(dict(array_of(array["id"]), cancelled=True))
+        live = [run_id for run_id in array_of(array["id"])["members"] if state_of(run_id).get("state") not in TERMINAL]
     for run_id in reversed(live):       # queued members first, so none starts while a running one is stopped
         cancel_run(run_id)
+    dispatch()
 
 
 def died(options) -> None:
@@ -1546,8 +1841,17 @@ def died(options) -> None:
         time.sleep(1)
     if run.is_dir() and state_of(options.id).get("state") not in TERMINAL:
         meta = json.loads((run / "meta.json").read_text())
-        emit(meta, "failed", exit_code=int(options.exit_code) if options.exit_code.lstrip("-").isdigit() else None,
-             result=options.result, infrastructure=True, note="the run ended without reporting")
+        more = {"infrastructure": True, "note": "the run ended without reporting"}
+        if meta.get("pool"):
+            try:        # its runtime may still work: it must be gone before its tasks are given to another
+                if meta["backend"] == "colab":
+                    subprocess.run(["colab", "stop", "--session", SESSION_PREFIX + options.id], timeout=120, capture_output=True)
+                elif meta["backend"] == "gce":
+                    instance_delete(instance_name(options.id), None)
+                more.update(pool_settle(meta, run, "failed", more))
+            except Exception as error:
+                more["note"] += f"; the tasks it left were not given back: {error}"
+        emit(meta, "failed", exit_code=int(options.exit_code) if options.exit_code.lstrip("-").isdigit() else None, result=options.result, **more)
     try:
         sweep()
     except Exception:
@@ -1654,7 +1958,7 @@ def pull(options) -> None:
         array = array_of(name) if task.isdigit() else None
         member = array_tasks(array).get(options.id, {}).get("run") if array and array.get("pack") else None
         if not member:
-            sys.exit(f"job fetch: the node has no run, array or task {options.id}")
+            sys.exit(f"job fetch: {options.id} has not started" if array and options.id in array_tasks(array) else f"job fetch: the node has no run, array or task {options.id}")
         members = [member]
     else:
         members = array_of(name)["members"] if array_of(name) else [name]
@@ -1690,7 +1994,12 @@ def gce_free() -> tuple[int, dict, dict]:
     """CPUs the project may still use now, and what is left of every quota in the region and in all regions."""
     def left(path: str) -> dict:
         status, body = cloud("GET", f"https://compute.googleapis.com/compute/v1/projects/{project()}{path}?fields=quotas")
-        return {quota["metric"]: quota["limit"] - quota["usage"] for quota in json.loads(body).get("quotas", [])} if status == 200 else {}
+        quotas = json.loads(body).get("quotas", []) if status == 200 else []
+        for quota in quotas:
+            metric = "" if quota["metric"] in ("CPUS", "CPUS_ALL_REGIONS") else quota["metric"]
+            limits = _cached.setdefault("limits", {})
+            limits[metric] = min(quota["limit"], limits.get(metric, quota["limit"])) if metric == "" else quota["limit"]
+        return {quota["metric"]: quota["limit"] - quota["usage"] for quota in quotas}
     regional, everywhere = left("/regions/" + gce_zones()[0].rsplit("-", 1)[0]), left("")
     return int(min(regional.get("CPUS", 0), everywhere.get("CPUS_ALL_REGIONS", regional.get("CPUS", 0)))), regional, everywhere
 
@@ -1710,7 +2019,7 @@ def fits_now(quotas: tuple[int, dict, dict], choices=GCE_CHOICES) -> str | None:
 
 def queue_of(group: str) -> tuple[list[dict], list[dict]]:
     """The group's tasks that have been started and those that wait, in the order they will start: run id, minutes since."""
-    started, waiting = [], []
+    started, waiting, group = [], [], GCE_GROUP if group == "gce" else group
     for number, task in sorted(pueue_tasks().items(), key=lambda pair: int(pair[0])):
         status = task["status"]
         state, detail = (status, {}) if isinstance(status, str) else next(iter(status.items()))
@@ -1793,8 +2102,8 @@ def where(options) -> None:
     configured = bool(storage().get("JOB_BUCKET_ACCOUNT"))
     if configured:
         free, regional, _ = gce_free()
-        room = len(facts["gce"]["started"]) < GCE_SLOTS and not facts["gce"]["waiting"]
-        facts["gce"].update(slots=GCE_SLOTS, cpus_free=free, c3_free=int(min(free, regional.get("C3_CPUS", free))), credit=credit(),
+        room = not held_back()
+        facts["gce"].update(cpus_free=free, c3_free=int(min(free, regional.get("C3_CPUS", free))), credit=credit(),
                             starts_now=fits_now((free, regional, {})) if room else None)
     if options.json:
         print(json.dumps(facts, indent=1))
@@ -1807,7 +2116,7 @@ def where(options) -> None:
     if not configured:
         print("gce    not configured on this node")
         return
-    print(f"gce    {len(gce['started'])} of {GCE_SLOTS} slots busy, {len(gce['waiting'])} in line; {gce['cpus_free']} CPUs free ({gce['c3_free']} of them c3); {credit_line(gce['credit'])}")
+    print(f"gce    {len(gce['started'])} running, {len(gce['waiting'])} in line for CPUs; {gce['cpus_free']} CPUs free ({gce['c3_free']} of them c3); {credit_line(gce['credit'])}")
     for run_id in gce["started"]:
         print("         " + doing(run_id))
     prices_now = [f"{name} ${cost:.2f}" for name in ("c3-standard-4", "c3-standard-8", "c3-highcpu-22", "c3d-standard-8", "e2-standard-8") if (cost := dollars_an_hour(name))]
@@ -1815,6 +2124,14 @@ def where(options) -> None:
         print("       spot, an hour: " + ", ".join(prices_now) + "  (all: `job machines`)")
     print("       a job starts about 15 s after its turn comes on Colab, about 70 s on Compute Engine")
     print("now:   " + advice(colab["free"] > 0, gce["starts_now"], gce["credit"]))
+
+
+def held_back() -> bool:
+    """Is what comes free on Compute Engine kept for a run that was passed for long enough?"""
+    def since(run_id: str) -> float:
+        stamp = RUNS / run_id / "passed"
+        return time.time() - stamp.stat().st_mtime if stamp.exists() else 0
+    return any(since(task["id"]) > GCE_PASS_HOURS * 3600 for task in queue_of("gce")[1])
 
 
 def advice(colab_free: bool, machine: str | None, known: dict | None) -> str:
@@ -1832,27 +2149,27 @@ def place_in_line(run_id: str, backend: str) -> str | None:
     """After a submission, for whoever sent it: does the run start now, and if not, would the other backend?"""
     started, waiting = queue_of(backend)
     ids = [task["id"] for task in waiting]
-    slots = COLAB_SLOTS if backend == "colab" else GCE_SLOTS
-    busy = len([task for task in started if task["id"] != run_id])
-    ahead = (ids.index(run_id) if run_id in ids else 0) + max(0, busy - slots + 1)
-    if not ahead and backend == "gce":
-        quotas, machine = gce_free(), json.loads((RUNS / run_id / "meta.json").read_text())["machine"]
-        size = re.search(r"-(\d+)$", machine)
-        if size and int(size[1]) > cpus_left(machine, quotas):
-            other = fits_now(quotas)
-            return (f"it waits for room in the quota: {cpus_left(machine, quotas)} CPUs are free for a {machine}"
-                    + (f". A {other} would start now: `job cancel {{}}` and submit with --machine {other}" if other else ""))
-    if not ahead:
-        return None
-    line = f"{ahead} in line before it on {backend} ({min(busy, slots)} of {slots} slots busy)"
-    if backend == "colab" and storage().get("JOB_BUCKET_ACCOUNT"):
-        other, (there, behind) = fits_now(gce_free()), queue_of("gce")
-        if other and len(there) < GCE_SLOTS and not behind:
-            line += f". Compute Engine would start it now; {credit_line(credit())}. To move it: `job cancel {{}}` and submit with --backend gce --machine {other} --retry"
-    elif backend == "gce":
-        others, queued = queue_of("colab")
+    if backend == "gce":
+        if run_id not in ids:
+            return None                 # its turn has come: the machine is being made
+        quotas, machine, ahead = gce_free(), json.loads((RUNS / run_id / "meta.json").read_text())["machine"], ids.index(run_id)
+        line = (f"it waits for CPUs: {cpus_left(machine, quotas)} are free for a {machine}" + (f", and {ahead} others wait too" if ahead else "")
+                + "; the line is in order of submission, and a smaller job may go before one that does not fit")
+        other, (others, queued) = None if held_back() else fits_now(quotas), queue_of("colab")
+        if other:
+            line += f". A {other} would start now: `job cancel {{}}` and submit with --machine {other}"
         if not queued and len(others) < COLAB_SLOTS:
             line += ". Colab has a free slot now (`job where`)"
+        return line
+    busy = len([task for task in started if task["id"] != run_id])
+    ahead = (ids.index(run_id) if run_id in ids else 0) + max(0, busy - COLAB_SLOTS + 1)
+    if not ahead:
+        return None
+    line = f"{ahead} in line before it on {backend} ({min(busy, COLAB_SLOTS)} of {COLAB_SLOTS} slots busy)"
+    if storage().get("JOB_BUCKET_ACCOUNT"):
+        other = None if held_back() else fits_now(gce_free())
+        if other:
+            line += f". Compute Engine would start it now; {credit_line(credit())}. To move it: `job cancel {{}}` and submit with --backend gce --machine {other} --retry"
     return line
 
 
@@ -2196,7 +2513,8 @@ def main() -> None:
     s.add_argument("--upload", action="append", default=[], metavar="FILE")
     s.add_argument("--record", action="append", default=[], metavar="CMD")
     s.add_argument("--time-cap", type=float, metavar="MINUTES")
-    s.add_argument("--array", type=int, metavar="N"); s.add_argument("--pack", type=int, metavar="K"); s.add_argument("--patch", metavar="FILE")
+    s.add_argument("--array", type=int, metavar="N"); s.add_argument("--pack", type=int, metavar="K"); s.add_argument("--workers", type=int, metavar="M")
+    s.add_argument("--task-memory", type=float, metavar="GB"); s.add_argument("--patch", metavar="FILE")
     s.add_argument("--retry", action="store_true")
     s.add_argument("--cache", action=CacheOption, metavar="KEY"); s.add_argument("--cache-path", action=CacheOption, metavar="PATH")
     s.add_argument("--cache-save", action=CacheOption, nargs=0)
@@ -2227,6 +2545,7 @@ def main() -> None:
     w = commands.add_parser("sweep"); w.set_defaults(action=sweep); w.add_argument("--unknown", action="store_true")
     d = commands.add_parser("_died"); d.set_defaults(action=died)
     d.add_argument("id"); d.add_argument("result"); d.add_argument("exit_code")
+    commands.add_parser("_dispatch").set_defaults(action=dispatch)
     r = commands.add_parser("_run"); r.set_defaults(action=run); r.add_argument("id")
     options = parser.parse_args()
     options.action(options)

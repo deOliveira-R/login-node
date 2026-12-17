@@ -7,7 +7,7 @@ jobs clone is made on the spot, so no network is needed either.
 
     python3 -m unittest discover -s tests -v
 """
-import hashlib, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+import hashlib, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time, types, unittest, urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -363,11 +363,25 @@ class Bucket(http.server.BaseHTTPRequestHandler):
     """Stands for the job bucket: keeps what is PUT, gives it back on GET, and wants the token."""
     objects: dict[str, bytes] = {}
 
+    lose_answers = 0        # so many times an object is made and the answer says the server failed
+
     def do_PUT(self):
+        if self.headers.get("x-goog-if-generation-match") == "0" and self.path in self.objects:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            return self.answer(412)
+        if Bucket.lose_answers and "/claim/" in self.path:
+            Bucket.lose_answers -= 1
+            self.objects[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
+            return self.answer(503)
         self.objects[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
         self.answer(200 if self.headers.get("Authorization") == "Bearer good-token" else 403)
 
     def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if query:           # a listing, two names a page
+            asked = {key: value[0] for key, value in urllib.parse.parse_qs(query).items()}
+            names = sorted(name[len(path):] for name in self.objects if name.startswith(path + asked["prefix"]) and name[len(path):] > asked.get("marker", ""))
+            return self.answer(200, (f"<R><IsTruncated>{str(len(names) > 2).lower()}</IsTruncated>" + "".join(f"<Key>{name}</Key>" for name in names[:2]) + "</R>").encode())
         self.answer(200 if self.path in self.objects else 404, self.objects.get(self.path, b"no such object"))
 
     def answer(self, status: int, body: bytes = b""):
@@ -422,6 +436,24 @@ class RunnerWithBucket(unittest.TestCase):
         self.assertIn("cache one restored", again.stdout)
         self.assertIn("cache two: nothing saved yet", again.stdout)
 
+    def test_runtimes_of_a_shared_queue_take_every_task_once(self):
+        results = {}
+        pool = {"array": "A", "of": 7, "at_once": 2}
+
+        def work(name: str) -> None:
+            results[name] = self.runner(name, command="echo $JOB_TASK > $JOB_OUT/answer; sleep 1", pool=pool, time_cap_minutes=10)
+        Bucket.lose_answers = 1         # curl asks again, is told 412, and the claim is its own all the same
+        workers = [threading.Thread(target=work, args=(name,)) for name in ("one", "two")]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        taken = [sorted(map(int, result["tasks"])) for result in results.values()]
+        self.assertEqual(sorted(taken[0] + taken[1]), list(range(1, 8)), results)
+        self.assertTrue(all(taken), "both took some")
+        names = [name.split("/pools/A/")[1] for name in Bucket.objects if "/pools/A/" in name]
+        self.assertEqual(sorted(name.split("/")[0] for name in names), ["claim"] * 7 + ["done"] * 7 + ["out"] * 7)
+
     def test_a_checkpoint_puts_the_output_so_far_in_the_bucket(self):
         result = self.runner("long", command="echo partial > $JOB_OUT/so-far.txt; sleep 4", checkpoint_minutes=0.02)
         archive = self.root / "checkpoint.tar.gz"
@@ -466,6 +498,44 @@ class Arrays(JobCase):
                          {"t1": "finished", "t2": "finished", "t3": "finished", "t4": "failed", "t5": "finished"})
         self.assertEqual(members[array_id + "-t5"]["run"], array_id + "-p3")
         self.assertNotEqual(self.job("submit", "--backend", "local", "--pack", "2", "--", "true").returncode, 0)
+
+    def test_a_shared_queue_gives_a_free_place_the_next_task(self):
+        array_id = self.submit("--array", "6", "--pack", "2", "--workers", "1", "--", "echo of $JOB_TASKS; [ $JOB_TASK != 1 ] || sleep 8; [ $JOB_TASK != 4 ]")
+        time.sleep(6)
+        going = {task["task"][-2:]: task["state"] for task in json.loads(self.job("status", array_id, "--tasks", "--json").stdout)}
+        verdict = self.verdict(array_id)
+        self.assertEqual((going["t1"], going["t2"]), ("started", "finished"), going)
+        self.assertEqual((verdict["state"], verdict["tasks"], verdict["failed"]), ("failed", 6, [array_id + "-t4"]))
+        result = self.result(array_id + "-w1")
+        self.assertLess(result["stages"]["command"]["seconds"], 13)         # the other five went by while the first one ran
+        self.assertEqual((self.folder(array_id + "-w1") / "out" / "t6" / "log").read_text(), "of 6\n")
+        self.assertFalse((self.jobs / "arrays" / f"{array_id}.pool").exists())
+
+    def test_a_shared_queue_outlives_a_lost_runtime_and_gives_up_what_kills_them(self):
+        mark = self.root / "mark-pool"
+        array_id = self.submit("--array", "4", "--pack", "1", "--workers", "1", "--",
+                               f"echo $JOB_TASK >> {mark}; [ $JOB_TASK != 2 ] || [ $(grep -c 2 {mark}) -gt 1 ] || {CancelAndRetry.LOSE_THE_RUNNER}; [ $JOB_TASK != 3 ] || {CancelAndRetry.LOSE_THE_RUNNER}")
+        self.job("wait", "--timeout", "5", array_id)
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], verdict["failed"]), ("failed", [array_id + "-t3"]))
+        self.assertEqual(sorted(mark.read_text().split()), ["1", "2", "2", "3", "3", "3", "4"])      # what had ended was not run again
+        members = json.loads(self.job("status", array_id).stdout)["members"]
+        self.assertIn("given up", members[array_id + "-t3"]["note"])
+        self.assertEqual(members[array_id + "-t1"]["run"], array_id + "-w1")
+        self.assertTrue((self.folder(array_id + "-w1") / "out" / "t1" / "log").exists())            # saved, though the run was lost
+        self.assertEqual(self.events(array_id + "-w1")[-1]["continued_as"], array_id + "-w1-s1")
+
+    def test_a_shared_queue_whose_setup_fails_is_not_tried_for_ever(self):
+        array_id = self.submit("--array", "3", "--pack", "1", "--workers", "1", "--setup", "false", "--", "true")
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], len(verdict["failed"]), verdict["runs"]), ("failed", 3, 1))
+
+    def test_cancelling_a_shared_queue_ends_it(self):
+        array_id = self.submit("--array", "5", "--pack", "1", "--workers", "2", "--", "sleep 300")
+        time.sleep(5)
+        self.assertEqual(self.job("cancel", array_id).returncode, 0)
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], len(verdict["cancelled"]), verdict["runs"]), ("cancelled", 5, 2))
 
     def test_cancelling_an_array_cancels_every_member(self):
         array_id = self.submit("--array", "3", "--", "sleep 300")
@@ -717,6 +787,59 @@ class Machines(unittest.TestCase):
                 with self.assertRaises(job.AllocationRefused) as never:         # 44 CPUs never fit in 24
                     job.Gce(dict(meta, machine="c3-standard-44"), Path(folder), log).create()
                 self.assertIn("can never hold", str(never.exception))
+
+    def line(self, machines: dict[str, str], free: int, regional: dict, stamps: dict[str, float] | None = None) -> list[str]:
+        """Which of these waiting runs (id: machine, in their order) `dispatch` starts."""
+        job, started = self.job, []
+        with tempfile.TemporaryDirectory() as folder:
+            for run_id, machine in machines.items():
+                (Path(folder) / run_id).mkdir()
+                (Path(folder) / run_id / "meta.json").write_text(json.dumps({"machine": machine}))
+                if run_id in (stamps or {}):
+                    stamp = Path(folder) / run_id / ("dispatched" if run_id.startswith("on") else "passed")
+                    stamp.touch()
+                    os.utime(stamp, (time.time() - stamps[run_id],) * 2)
+            tasks = {str(number): {"group": "gce", "label": "job:" + run_id, "status": {"Running": {}} if run_id.startswith("on") else {"Stashed": {"enqueue_at": None}}}
+                     for number, run_id in enumerate(machines, 8)}         # 8, 9, 10: in the order of numbers, not of their texts
+            names = {str(number): run_id for number, run_id in enumerate(machines, 8)}
+            with mock.patch.multiple(job, JOBS=Path(folder), RUNS=Path(folder), pueue_tasks=lambda: tasks, gce_free=lambda: (free, regional, {}),
+                                     pueue=lambda verb, number: started.append(names[number])), mock.patch.dict(job._cached, {"limits": {"": 32, "C3_CPUS": 24}}):
+                job.dispatch(options=True)
+        return started
+
+    def test_the_line_for_cpus_starts_what_fits_in_order(self):
+        big, small = "c3-standard-8", "c3d-standard-4"
+        self.assertEqual(self.line({"a": big, "b": small, "c": small}, 7, {"C3_CPUS": 0}), ["b"])                 # 7 - 4 leaves 3
+        self.assertEqual(self.line({"a": big, "b": big, "c": small}, 12, {"C3_CPUS": 24}), ["a", "c"])
+        self.assertEqual(self.line({"a": big, "b": big, "c": big, "d": big}, 31, {"C3_CPUS": 8}), ["a"])           # the family's own quota
+        self.assertEqual(self.line({"a": small, "b": small}, 31, {"SSD_TOTAL_GB": 60}), ["a"])
+        self.assertEqual(self.line({"on1": big, "a": small}, 8, {"C3_CPUS": 24}, {"on1": 30}), [])                 # its machine is being made
+        self.assertEqual(self.line({"on1": big, "a": small}, 8, {"C3_CPUS": 24}, {"on1": 9000}), ["a"])
+        self.assertEqual(self.line({"a": big, "b": small}, 7, {}), [])                                             # Google did not answer
+        self.assertEqual(self.line({"a": big, "b": small}, 7, {"C3_CPUS": 24}, {"a": 3600}), ["b"])
+        self.assertEqual(self.line({"a": big, "b": small}, 7, {"C3_CPUS": 24}, {"a": 5 * 3600}), [])               # passed for long enough
+        self.assertEqual(self.line({"a": "c3-standard-44", "b": small}, 7, {"C3_CPUS": 24}), ["a", "b"])           # never fits: it starts, to fail
+        self.assertEqual([self.job.cpus_of(name) for name in ("e2-micro", "c3-highcpu-22", "c3-standard-22-lssd", "e2-custom-4-8192")], [2, 22, 22, 4])
+
+    def test_a_task_killed_for_memory_runs_once_more_alone(self):
+        source = RUNNER.read_text()
+        runner = types.ModuleType("runner")
+        exec(compile(source[:source.rindex("main()")], str(RUNNER), "exec"), runner.__dict__)
+        kills = iter(range(1000))
+        runner.memory_kills, runner.memory_available, runner.POOL_LOOK = lambda: next(kills), lambda: None, 1
+        with tempfile.TemporaryDirectory() as folder, open(os.devnull, "w") as nowhere, mock.patch("sys.stdout", nowhere):
+            out, marks = Path(folder) / "out", Path(folder) / "marks"
+            out.mkdir()
+            command = f"echo $JOB_TASK $(ls {folder}/on 2>/dev/null | wc -l) >> {marks}; mkdir -p {folder}/on; touch {folder}/on/$JOB_TASK; sleep 1; rm {folder}/on/$JOB_TASK; [ $JOB_TASK != 1 ] || [ $(grep -c '^1 ' {marks}) -gt 1 ] || exit 137; [ $JOB_TASK != 2 ] || exit 137"
+            spec = {"id": "r", "command": command, "pool": {"array": "a", "of": 4, "at_once": 2, "folder": folder + "/store"}}
+            (Path(folder) / "store").mkdir()
+            result = {"machine": {"memory_mb": 1000}}
+            runner.shell_pool(Path(folder) / "root", spec, command, Path(folder), dict(os.environ), time.monotonic() + 600, out, result)
+            tasks = result["tasks"]
+            self.assertEqual([tasks[str(number)]["exit_code"] for number in range(1, 5)], [0, 137, 0, 0])
+            self.assertIn("then run alone", tasks["1"]["note"])
+            self.assertIn("also when it ran alone", tasks["2"]["note"])
+            self.assertEqual([line.split()[1] for line in marks.read_text().splitlines()[-2:]], ["0", "0"])      # nobody beside them
 
     def test_a_machine_that_could_not_be_prepared_is_replaced_within_the_run(self):
         job = self.job

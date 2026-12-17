@@ -31,12 +31,14 @@ Each setup command runs under `bash -e -o pipefail`, so it stops at a failing
 command. Bash does not count a failure on the left of `&&` or `||`: a step
 that must succeed belongs in a setup command of its own, or on its own line.
 """
-import hashlib, json, os, platform, queue, re, resource, shutil, signal, subprocess, tarfile, threading, time
+import hashlib, json, os, platform, queue, re, resource, shutil, signal, subprocess, tarfile, threading, time, urllib.parse
 from pathlib import Path
 
 CHUNK = 64 << 20         # a cache kept on the node travels in pieces: one large transfer to or from a runtime times out
 TIMED_OUT = 124          # the exit code `timeout` uses, for a job stopped by its time cap
 WRONG_MACHINE = 75       # EX_TEMPFAIL: the machine is not the kind the job required
+POOL_LOOK = float(os.environ.get("JOB_POOL_LOOK", 60))         # seconds between two looks for tasks of a shared queue, when there was none
+POOL_SILENT = float(os.environ.get("JOB_POOL_SILENT", 900))    # a bucket that says nothing for so long ends a runtime that has nothing to do
 # What a notebook kernel sets for itself and a job's own Python must not inherit: a plotting
 # backend that only exists in the kernel's environment, and the kernel's module path.
 KERNEL_VARIABLES = re.compile(r"MPLBACKEND|PYTHONPATH|PYTHONWARNINGS|JPY_.*|PYDEVD_.*")
@@ -113,6 +115,8 @@ def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: floa
     process = subprocess.Popen(words, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                start_new_session=True)       # its own process group, so the cap reaches every child
+    if used is not None:
+        used["session"] = process.pid
     timed_out = threading.Event()
 
     def stop() -> None:
@@ -134,6 +138,7 @@ def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: floa
     _, status, usage = os.wait4(process.pid, 0)
     code = process.returncode = os.waitstatus_to_exitcode(status)
     if used is not None:
+        used.pop("session")
         used.update(cpu_seconds=round(usage.ru_utime + usage.ru_stime, 1), peak_process_mb=usage.ru_maxrss // 1024)
     if timer:
         timer.cancel()
@@ -177,11 +182,246 @@ def shell_pack(spec: dict, command: list[str] | str, cwd: Path, environment: dic
     return next((ended[task]["exit_code"] for task in sorted(ended) if ended[task]["exit_code"] != 0), 0), any(task["timed_out"] for task in ended.values())
 
 
+class FolderStore:
+    """What the runtimes of a shared queue tell each other, in a folder: for the local backend, whose runs share a disk."""
+
+    def __init__(self, folder: str):
+        self.folder = Path(folder)
+
+    def names(self) -> set[str] | None:
+        return {str(path.relative_to(self.folder)) for path in self.folder.rglob("*") if path.is_file()}
+
+    def create(self, name: str, text: str) -> bool | None:
+        path = self.folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(path, "x") as file:
+                file.write(text)
+            return True
+        except FileExistsError:
+            return False
+
+    def put(self, name: str, local: Path) -> bool:
+        path = self.folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local, path)
+        return True
+
+
+class BucketStore:
+    """The same in the job bucket, under pools/ARRAY/, which is what Colab and Compute Engine runtimes both reach."""
+
+    def __init__(self, root: Path, spec: dict):
+        self.root, self.spec, self.prefix = root, spec, f"pools/{spec['pool']['array']}/"
+
+    def scratch(self) -> Path:
+        return Path(f"{self.root}.pool.{threading.get_ident()}")
+
+    def names(self) -> set[str] | None:
+        """Every name in it, a page of a thousand at a time; None when the bucket did not answer: that is not an empty one."""
+        found, marker = set(), ""
+        while True:
+            page = self.scratch()
+            query = urllib.parse.urlencode({"prefix": self.prefix, **({"marker": marker} if marker else {})})
+            if bucket_transfer(self.root, self.spec, "GET", "?" + query, page) != 200:
+                return None
+            listed = page.read_text()
+            page.unlink()
+            keys = re.findall(r"<Key>([^<]+)</Key>", listed)
+            found.update(key[len(self.prefix):] for key in keys)
+            if not keys or "<IsTruncated>true" not in listed:
+                return found
+            marker = keys[-1]
+
+    def create(self, name: str, text: str) -> bool | None:
+        """Make an object only if there is none of that name: True if this made it, False if another did, None if nobody can tell."""
+        file = self.scratch()
+        file.write_text(text)
+        status = bucket_transfer(self.root, self.spec, "PUT", self.prefix + name, file, headers=("x-goog-if-generation-match: 0",))
+        if status == 412:       # or a first try of ours that did arrive, though its answer did not
+            status = bucket_transfer(self.root, self.spec, "GET", self.prefix + name, file)
+            made = None if status != 200 else file.read_text() == text
+        else:
+            made = True if status == 200 else None
+        file.unlink(missing_ok=True)
+        return made
+
+    def put(self, name: str, local: Path) -> bool:
+        return bucket_transfer(self.root, self.spec, "PUT", self.prefix + name, local) == 200
+
+
+def memory_available() -> int | None:
+    """MB that can still be used without swapping."""
+    return next((int(line.split()[1]) // 1024 for line in text("/proc/meminfo").splitlines() if line.startswith("MemAvailable")), None)
+
+
+def memory_kills() -> int | None:
+    """How many processes the kernel has killed for want of memory since it started."""
+    return next((int(line.split()[1]) for line in text("/proc/vmstat").splitlines() if line.startswith("oom_kill ")), None)
+
+
+def memory_of(sessions: set[int]) -> dict[int, int]:
+    """MB held now by the processes of each of these sessions (a task and all it started)."""
+    held, page = dict.fromkeys(sessions, 0), os.sysconf("SC_PAGE_SIZE")
+    for process in os.listdir("/proc") if Path("/proc").is_dir() else ():
+        if process.isdigit():
+            facts = text(f"/proc/{process}/stat").rpartition(")")[2].split()
+            if len(facts) > 21 and int(facts[3]) in held:
+                held[int(facts[3])] += int(facts[21]) * page >> 20
+    return held
+
+
+def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, environment: dict, deadline: float, out: Path, result: dict) -> tuple[int, bool]:
+    """A shared queue: run the command for one task of the array after another, `at_once` of them at a time, until no
+    runtime of the array finds a task nobody has taken. Folders, logs and $JOB_TASK are as in a pack.
+
+    The store holds claim/T, made by the one runtime that took task T (its run's id is in it), then out/T.tar.gz, what
+    the task wrote, then done/T.RUN, how it ended. The node gives the tasks of a lost runtime back by deleting their
+    claims, so `done` is only said of a task whose output is safe.
+
+    No task is taken that could meet the end of this runtime's own time: at its time cap, or without one in the second
+    half of that time. A task the kernel killed for want of memory while others ran beside it is run once more, alone,
+    when there is nothing else left to do here."""
+    pool, lines = spec["pool"], queue.Queue()
+    store = FolderStore(pool["folder"]) if pool.get("folder") else BucketStore(root, spec)
+    cap, need = pool.get("task_cap_minutes"), pool.get("task_memory_mb")
+    last_start = deadline - cap * 60 if cap else (time.monotonic() + deadline) / 2
+    total = result["machine"].get("memory_mb")
+    running: dict[int, dict] = {}       # task: its thread, its process's session, whether it had company
+    ended: dict[int, dict] = {}
+    again: list[int] = []               # killed for memory: to be run alone
+    program = command if isinstance(command, list) else ["bash", "-c", command]
+    # When memory runs out the kernel is to kill a task, not this runner.
+    program = ["bash", "-c", 'echo 500 2>/dev/null > /proc/self/oom_score_adj; exec "$@"', "job", *program]
+
+    def one(task: int, facts: dict) -> None:
+        folder = out / f"t{task}"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        started, kills, ends = time.monotonic(), memory_kills(), deadline
+        if cap:
+            ends = min(deadline, started + cap * 60)
+        lines.put(f"[job] task {task}: began{' again, alone' if task in again else ''}\n")
+        with open(folder / "log", "w") as log:
+            def say(line: str) -> None:
+                log.write(line)
+                log.flush()
+                lines.put(f"[t{task}] {line}")
+            try:
+                code, timed_out = shell(program, cwd, dict(environment, JOB_TASK=str(task), JOB_TASKS=str(pool["of"]), JOB_ARRAY=pool["array"],
+                                                             JOB_OUT=str(folder)), ends, say=say, used=facts)
+            except Exception as error:
+                code, timed_out = 1, False
+                say(f"[job] task {task} could not be run: {error}\n")
+        seconds = round(time.monotonic() - started, 1)
+        for_memory = code in (137, -9) and not timed_out and (kills is None or memory_kills() != kills)
+        if for_memory and task not in again and facts["company"]:
+            facts["again"] = True
+            lines.put(f"[job] task {task}: killed for want of memory after {seconds} s; it runs once more, alone, when nothing else is left to do here\n")
+            return
+        entry = {"exit_code": code, "timed_out": timed_out, "seconds": seconds, **{key: facts[key] for key in ("cpu_seconds", "peak_process_mb") if key in facts}}
+        if for_memory:
+            entry["note"] = "killed for want of memory" + (", also when it ran alone" if task in again else " with the machine to itself")
+        elif task in again:
+            entry["note"] = "killed for want of memory beside others, then run alone"
+        archive = Path(f"{root}.task.{task}.tar.gz")
+        try:
+            with tarfile.open(archive, "w:gz", compresslevel=1) as packed:
+                packed.add(folder, arcname=".")
+            if not (store.put(f"out/{task}.tar.gz", archive) and store.create(f"done/{task}.{spec['id']}", json.dumps(entry))):
+                lines.put(f"[job] task {task}: its result could not be put in the bucket; it comes back with the run\n")
+        except Exception as error:
+            lines.put(f"[job] task {task}: its result could not be stored ({error}); it comes back with the run\n")
+        archive.unlink(missing_ok=True)
+        ended[task] = entry
+        tasks = out / f"tasks.json.{task}"
+        tasks.write_text(json.dumps(dict(sorted(ended.copy().items())), indent=1) + "\n")
+        tasks.replace(out / "tasks.json")
+        lines.put(f"[job] task {task}: exit {code} after {seconds} s\n")
+
+    def begin(task: int) -> None:
+        facts = running[task] = {"company": bool(running)}
+        for other in running.values():
+            other["company"] = other["company"] or len(running) > 1
+        facts["thread"] = threading.Thread(target=one, args=(task, facts))
+        facts["thread"].start()
+
+    def room() -> bool:
+        """Is there memory for one more? Those that run may still grow to what a task needs."""
+        available = memory_available()
+        if not running or available is None:
+            return True
+        if not need:
+            return not total or available >= total / 10
+        held = memory_of({session for facts in running.values() if (session := facts.get("session"))})
+        return available - sum(max(0, need - held.get(facts.get("session"), 0)) for facts in running.values()) >= need
+
+    def take() -> int | None:
+        """The first task nobody has taken, now ours; 0 if there is none; None if the store did not answer."""
+        while True:
+            names = store.names()
+            if names is None:
+                return None
+            taken = {int(name.split("/")[1].split(".")[0]) for name in names if name.startswith(("claim/", "done/"))}
+            task = next((task for task in range(1, pool["of"] + 1) if task not in taken), 0)
+            if not task:
+                return 0
+            made = store.create(f"claim/{task}", spec["id"])
+            if made is None:
+                return None
+            if made and task not in running and task not in ended and task not in again:
+                return task
+
+    look, silent_since, told = 0.0, None, False       # when to look in the store again; since when it has not answered
+    while True:
+        until = time.monotonic() + 1        # tasks that never stop talking must not keep the next ones from starting
+        try:
+            while time.monotonic() < until:
+                show(lines.get(timeout=0.5))
+        except queue.Empty:
+            pass
+        for task in [task for task, facts in running.items() if not facts["thread"].is_alive()]:
+            if running.pop(task).get("again"):
+                again.append(task)
+            look = 0.0
+        alone = any(task in again for task in running)
+        now = time.monotonic()
+        idle = not running      # nothing runs: what is found now decides whether this runtime ends
+        if now < last_start and not alone and len(running) < pool["at_once"] and (now >= look or idle and silent_since is None):
+            if not room():
+                if not told:
+                    show(f"[job] {len(running)} tasks run and {memory_available()} MB of memory are free: the next one waits\n")
+                told = True
+                continue
+            told, task = False, take()
+            if task:
+                silent_since = None
+                begin(task)
+                continue
+            silent_since = None if task == 0 else silent_since or now
+            look = now + (POOL_LOOK if task == 0 else POOL_LOOK / 4)       # a lost runtime's tasks may come back while ours still run
+        if running or not lines.empty():
+            continue
+        left = [task for task in again if task not in ended]
+        if silent_since and now < last_start and now - silent_since < POOL_SILENT:
+            continue
+        if not left:
+            break
+        begin(left[0])
+    if silent_since:
+        show("[job] the bucket no longer says which tasks are left: this runtime ends\n")
+    elif time.monotonic() >= last_start:
+        show("[job] no task is begun so late in this runtime's time; another runtime goes on if any are left\n")
+    show(f"[job] this runtime ran {len(ended)} of the {pool['of']} tasks\n")
+    result["tasks"] = {str(task): ended[task] for task in sorted(ended)}
+    return next((ended[task]["exit_code"] for task in sorted(ended) if ended[task]["exit_code"] != 0), 0), any(task["timed_out"] for task in ended.values())
+
+
 def archive_tool() -> str:
     return "pigz -1" if shutil.which("pigz") else "gzip -1"
 
 
-def bucket_transfer(root: Path, spec: dict, method: str, name: str, local: Path, notes: dict | None = None) -> int:
+def bucket_transfer(root: Path, spec: dict, method: str, name: str, local: Path, notes: dict | None = None, headers: tuple = ()) -> int:
     """GET or PUT one object of the job bucket with curl; returns the HTTP status (0: no answer).
     The token is a short-lived one for an account that reaches this bucket only. The node
     renews the file during a long job, so it is read at the moment of use, and it goes to
@@ -193,11 +433,13 @@ def bucket_transfer(root: Path, spec: dict, method: str, name: str, local: Path,
     transfer = ["--upload-file", str(local)] if method == "PUT" else ["--output", str(local)]
     for key, value in (notes or {}).items():        # kept with the object: who wrote it, from which revision
         transfer += ["--header", f"x-goog-meta-{key}: {value}"]
+    for line in headers:
+        transfer += ["--header", line]
     done = subprocess.run(["curl", "--silent", "--show-error", "--retry", "3", "--header", f"@{header}",
                            "--write-out", "%{http_code}", *transfer, url], capture_output=True, text=True)
     header.unlink(missing_ok=True)
     status = int(done.stdout[-3:]) if done.stdout[-3:].isdigit() else 0
-    if status not in (200, 404):
+    if status not in (200, 404, 412):      # 412: there is one already, and only a new one was wanted
         print(f"[job] bucket {method} {name}: HTTP {status} {done.stderr.strip()[:200]}", flush=True)
     if status != 200 and method == "GET":
         local.unlink(missing_ok=True)       # what was written is an error message, not the object
@@ -342,7 +584,7 @@ def main() -> None:
     deadline = began + spec["time_cap_minutes"] * 60 if spec.get("time_cap_minutes") else None
     inherited = {key: value for key, value in os.environ.items() if not KERNEL_VARIABLES.fullmatch(key)}
     environment = {**inherited, **spec.get("env", {}), "JOB_ID": spec["id"], "JOB_ROOT": str(root), "JOB_OUT": str(out)}
-    if spec.get("array") and not spec.get("pack"):
+    if "task" in (spec.get("array") or {}):
         environment.update(JOB_TASK=str(spec["array"]["task"]), JOB_TASKS=str(spec["array"]["tasks"]), JOB_ARRAY=spec["array"]["id"])
     if spec.get("bucket"):      # the job's own commands may use the bucket too (gcloud reads the token file)
         environment.update(JOB_BUCKET=spec["bucket"], JOB_BUCKET_TOKEN_FILE=f"{root}.token",
@@ -421,6 +663,8 @@ def main() -> None:
             code = int(what())
         elif name == "command" and spec.get("pack"):
             code, timed_out = shell_pack(spec, what, cwd, environment, deadline, out, result)
+        elif name == "command" and spec.get("pool"):
+            code, timed_out = shell_pool(root, spec, what, cwd, environment, deadline, out, result)
         else:           # setup stops at its first failing command: a tool that silently did not install costs a wrong run later
             code, timed_out = shell(what, cwd, environment, deadline, strict=name.startswith("setup"))
         after = resource.getrusage(resource.RUSAGE_CHILDREN)

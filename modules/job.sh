@@ -31,7 +31,30 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
+# Compute Engine runs wait stashed until the CPU quota has room (see dispatch in bin/job). Every submission and
+# every end of a run looks at the line; this looks for room that something else has left.
+cat > "$HOME/.config/systemd/user/job-dispatch.service" <<UNIT
+[Unit]
+Description=Start the Compute Engine runs whose turn it is
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/job _dispatch
+UNIT
+cat > "$HOME/.config/systemd/user/job-dispatch.timer" <<UNIT
+[Unit]
+Description=Start the Compute Engine runs whose turn it is
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl --user daemon-reload
+systemctl --user enable --now job-dispatch.timer
 systemctl --user enable --now job-report.timer
 
 "$HOME/.local/bin/job" ls >/dev/null && echo "job installed: $(readlink "$HOME/.local/bin/job")"

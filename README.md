@@ -16,7 +16,7 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   job submit --repo URL --rev REV [--setup CMD]... [--env K=V] [--high-mem]
              [--cache KEY --cache-path PATH [--cache-save]]... [--data NAME:PATH]
              [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
-             [--patch FILE] [--array N [--pack K]] [--retry] [--owner WHO]
+             [--patch FILE] [--array N [--pack K [--workers M]]] [--retry] [--owner WHO]
              [--backend colab|gce] [--machine NAME] [--on-demand]
              (-- COMMAND | --script FILE [-- ARGUMENTS])
   job ls | status ID | log [-f] ID | peek ID [PATH] | wait ID | cancel ID
@@ -44,7 +44,10 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     event, under the array's id, when the last one ends: the single verdict,
     with the members that failed. With `--pack K`, K tasks at a time share
     one runtime, each with its own exit code, log and output folder: for
-    many small single-core tasks.
+    many small single-core tasks. With `--workers M` as well, M runtimes take
+    the tasks from one shared list, K at a time each: for tasks of unequal
+    length, where fixed packs leave most cores idle. The tasks of a lost
+    runtime go back on the list, so a task must bear being run again.
   - `--retry` queues a job once more if the runtime or a transfer was lost,
     never when the command itself failed. `--checkpoint MINUTES` copies the
     output to the bucket while the job runs, so that a lost runtime leaves
@@ -99,7 +102,8 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   before that copy is deployed.
 - `modules/pueue.sh` installs [pueue](https://github.com/Nukesor/pueue), the
   node's command queue, which `job` submits through: the `colab` group caps
-  how many runtimes are open at once (`pueue parallel N -g colab`). Use
+  how many runtimes are open at once (`pueue parallel N -g colab`), and runs for
+  Compute Engine wait stashed in `gce` until the CPU quota has room for them. Use
   `job cancel`, not `pueue kill`, to stop a run: `pueue kill` is SIGKILL and
   leaves the session to the sweep. `bin/pueue-event` is pueue's completion
   callback: it writes the `~/jobs/events.jsonl` line for tasks queued by
