@@ -4,6 +4,7 @@
 # `git pull` updates it.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"      # a Tailscale SSH session has none, and systemctl --user needs it
 mkdir -p "$HOME/.local/bin" "$HOME/jobs/runs" "$HOME/jobs/cache"
 for tool in job ts-runner-key; do ln -sf "$repo/bin/$tool" "$HOME/.local/bin/$tool"; done
 command -v pueue >/dev/null || { echo "job queues its runs through pueue: run modules/pueue.sh first" >&2; exit 1; }
