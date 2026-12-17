@@ -7,7 +7,7 @@ jobs clone is made on the spot, so no network is needed either.
 
     python3 -m unittest discover -s tests -v
 """
-import hashlib, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time, types, unittest, urllib.parse
+import hashlib, http.server, importlib.machinery, importlib.util, json, os, shutil, socket, subprocess, sys, tempfile, threading, time, types, unittest, urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -415,6 +415,15 @@ class RunnerWithBucket(unittest.TestCase):
         Path(f"{root}.spec.json").write_text(json.dumps({"id": name, "bucket": "b", "bucket_url": f"http://127.0.0.1:{self.server.server_port}", **spec}))
         done = subprocess.run([sys.executable, str(RUNNER)], env=dict(os.environ, JOB_ROOT=str(root)), capture_output=True, text=True)
         return json.loads(Path(f"{root}.result.json").read_text()) | {"log": done.stdout + done.stderr}
+
+    def test_the_runner_says_what_its_machine_does(self):
+        with mock.patch.dict(os.environ, {"JOB_PULSE_MINUTES": "0.03"}):
+            log = self.runner("beats", command="echo hello; sleep 6")["log"]
+        beats = [json.loads(line[len("[job] pulse "):]) for line in log.splitlines() if line.startswith("[job] pulse ")]
+        self.assertGreater(len(beats), 1, log)
+        self.assertEqual(beats[-1]["cpus"], os.cpu_count())
+        self.assertGreaterEqual(beats[-1]["quiet"], 2)
+        self.assertLess(beats[-1]["busy"], beats[-1]["cpus"])
 
     def test_a_dataset_is_stored_by_one_job_and_read_by_others(self):
         made = self.runner("maker", command="mkdir -p made/deep; echo numbers > made/deep/file", data_save=[{"name": "set", "path": "made"}])
@@ -890,6 +899,114 @@ class Machines(unittest.TestCase):
                 self.assertIn("job submit:", done.stderr)
 
 
+class Health(unittest.TestCase):
+    """What `job health` calls trouble, and who is told."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("job_health", str(JOB))
+        cls.job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job_health", loader))
+        loader.exec_module(cls.job)
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="jh-", dir="/tmp"))         # a socket's path must be short
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for name in ("runs", "arrays", "home/.claude/sessions"):
+            (self.root / name).mkdir(parents=True)
+        patches = mock.patch.multiple(self.job, JOBS=self.root, RUNS=self.root / "runs", ARRAYS=self.root / "arrays", EVENTS=self.root / "events.jsonl")
+        patches.start()
+        self.addCleanup(patches.stop)
+
+    def run_of(self, name: str, pulses: list[dict], up: float = 60, backend: str = "gce", **meta) -> dict:
+        """A run whose machine has been up for so many minutes, with these reports, five minutes apart, the last one now."""
+        folder = self.root / "runs" / name
+        folder.mkdir()
+        spec = {"id": name, "backend": backend, "machine": "c3-standard-8", "owner": "me", **meta}
+        (folder / "meta.json").write_text(json.dumps(spec))
+        for stamp in ("pid", "instance"):
+            (folder / stamp).write_text("{}")
+            os.utime(folder / stamp, (time.time() - up * 60,) * 2)
+        last = meta.get("heard", 0)
+        (folder / "log").write_text("".join("[job] pulse " + json.dumps({"time": time.time() - 60 * (last + 5 * (len(pulses) - 1 - number)), "cpus": 8, "quiet": 0, **pulse}) + "\n"
+                                            for number, pulse in enumerate(pulses)))
+        return spec
+
+    def verdict(self, *arguments, waiting: bool = False, **more) -> str | None:
+        spec = self.run_of(*arguments, **more)
+        found = self.job.trouble_of(spec["id"], spec, waiting)
+        return found and found[0]
+
+    def test_a_machine_that_does_nothing_is_told_from_one_that_works(self):
+        idle, works = {"busy": 0.02, "quiet": 1500}, {"busy": 1.0, "quiet": 9000}
+        self.assertEqual(self.verdict("a", [works, idle, idle, idle]), "idle")
+        self.assertIsNone(self.verdict("b", [works] * 12))                                  # one core, in silence: it works
+        self.assertIsNone(self.verdict("c", [idle, idle, works]))
+        self.assertIsNone(self.verdict("d", [idle] * 2))                                    # too early to say
+        self.assertIsNone(self.verdict("e", [{"busy": 0.02, "quiet": 5}] * 4))              # it still writes
+        self.assertEqual(self.verdict("f", [{"busy": 0.02, "quiet": 5}] * 6), "idle")       # but not for ever
+        self.assertIsNone(self.verdict("g", [idle | {"gpu_percent": 90}] * 6))
+        self.assertEqual(self.verdict("h", [works], heard=40), "silent")
+        self.assertEqual(self.verdict("i", [works], up=200, time_cap_minutes=120), "over-cap")
+        self.assertIsNone(self.verdict("j", [], up=200))                                    # of before runs said whom to tell: no report is no sign
+
+    def test_a_long_wait_is_trouble(self):
+        spec = self.run_of("w", [])
+        self.assertIsNone(self.job.trouble_of("w", spec, True))
+        os.utime(self.root / "runs" / "w" / "meta.json", (time.time() - 9 * 3600,) * 2)
+        self.assertEqual(self.job.trouble_of("w", spec, True)[0], "waits")
+        (self.root / "runs" / "w" / "instance").unlink()
+        os.utime(self.root / "runs" / "w" / "pid", (time.time() - 2 * 3600,) * 2)
+        self.assertEqual(self.job.trouble_of("w", spec, False)[0], "no-machine")
+
+    def test_an_agent_is_written_to_in_its_inbox_and_once(self):
+        path, heard, mails = str(self.root / "s.sock"), [], []
+        inbox = socket.socket(socket.AF_UNIX)
+        inbox.bind(path)
+        inbox.listen()
+
+        def listen() -> None:
+            while True:
+                try:
+                    connection, _ = inbox.accept()
+                except OSError:
+                    return
+                heard.append(json.loads(connection.makefile().readline()))
+        threading.Thread(target=listen, daemon=True).start()
+        self.addCleanup(inbox.close)
+        (self.root / "home/.claude/sessions/1.json").write_text(json.dumps({"sessionId": "S", "messagingSocketPath": path}))
+        agent, gone = {"kind": "agent", "session": "S", "name": "Ann", "host": "h"}, {"kind": "agent", "session": "T", "name": "Bob", "host": "h"}
+        for name, contact in (("bad", agent), ("lost", gone), ("seen", agent), ("again", agent)):
+            self.run_of(name, [], contact=contact)
+        stuck = [{"id": "bad", "what": "idle", "why": "it sleeps", "owner": "me", "contact": agent}, {"id": "lost", "what": "idle", "why": "it sleeps", "owner": "me", "contact": gone}]
+        with mock.patch.multiple(self.job, troubles=lambda: stuck, send_mail=lambda subject, *rest: mails.append(subject)), mock.patch.object(Path, "home", lambda: self.root / "home"):
+            self.job.check(None)
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            (self.root / "runs" / "seen" / "waited").touch()
+            (self.root / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in (
+                {"id": "bad", "state": "failed", "time": stamp, "exit_code": 3}, {"id": "seen", "state": "failed", "time": stamp, "exit_code": 3},
+                {"id": "again", "state": "failed", "time": stamp, "retried_as": "again-r1"}, {"id": "bad", "state": "finished", "time": stamp})))
+            self.job.check(None)
+            self.job.check(None)
+            time.sleep(0.5)
+            said = [message["message"]["content"] for message in heard]
+            self.assertEqual(len(said), 2, said)
+            self.assertIn("it sleeps", said[0])
+            self.assertIn("exit 3", said[1])
+            self.assertEqual(mails, [])                                                     # Bob's agent may still come back
+            with mock.patch.object(self.job, "NOTICE_PATIENCE", 0):
+                self.job.check(None)
+            self.assertEqual(len(mails), 1)
+            self.assertIn("lost", mails[0])
+        self.assertEqual(list((self.root / "notices").glob("*.json")), [])
+
+    def test_a_report_has_one_set_of_figures_for_text_and_mail(self):
+        blocks = [("title", "Day"), ("table", ("run", "cost"), [("2026-a", "$1.50"), ("b<c", "$10.00")], ("all", "$11.50"))]
+        self.assertIn("  2026-a   $1.50\n  b<c     $10.00\n  all     $11.50", self.job.as_text(blocks))
+        page = self.job.as_html(blocks)
+        self.assertIn("b&lt;c", page)
+        self.assertEqual(page.count("<tr>"), 4)
+
+
 class Preparation(unittest.TestCase):
     """lib/gce-startup.sh: the part that prepares a machine, run with stand-ins for what it calls."""
 
@@ -978,6 +1095,17 @@ class Client(unittest.TestCase):
                 self.client.with_profiles(["--profile", "bad"])
         finally:
             os.chdir(before)
+
+    def test_a_job_says_whom_to_tell(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "S1", "CLAUDE_PID": "1", "CLAUDE_CODE_MESSAGING_TOKEN": "secret"}):
+            said = self.client.asking()
+            self.assertIn('"session": "S1"', said)
+            self.assertNotIn("secret", said)
+        with mock.patch.dict(os.environ, {"JOB_MAIL": "a@example.invalid"}):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            said = self.client.asking()
+        self.assertIn('"kind": "user"', said)
+        self.assertIn("a@example.invalid", said)
 
     def test_a_loop_around_the_command_keeps_its_input(self):
         tools = self.root / "tools"

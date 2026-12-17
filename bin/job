@@ -40,6 +40,9 @@
                            they ended, what they used, what was lost or refused
     job where [--json]     which backend to use now: slots and CPUs free, who is in
                            line, what it costs, the credit left
+    job health [--json]    what looks wrong: a machine that does nothing, one not heard
+                           of, a long wait, a leftover machine, the queue itself; and
+                           how many CPUs each running job uses
     job credit [set DOLLARS [--until DATE] [--hourly DOLLARS]]
                            the dollar credit left, estimated from what a person
                            last read in Google's console; --hourly is what the
@@ -191,6 +194,14 @@ A run belongs to an owner: `--owner WHO`, or $JOB_OWNER in the environment of
 whoever submits. `job ls --mine` lists one's own; `job cancel` refuses another
 owner's run without --force. The queue itself is first come, first served.
 
+A job also keeps whom to tell about it: the Claude Code session that submitted it
+(id, name, folder, machine), or a person ($JOB_MAIL). `job where` shows them.
+Every five minutes the node looks for trouble (`job health`, modules/job.sh) and
+tells them once when one begins, and when a job failed that nobody waits for with
+`job wait`: an agent on this machine gets it in its session's inbox, which wakes
+it; a person gets a mail. A notice that reaches no agent stays in ~/jobs/notices,
+and one of a stuck job goes to REPORT_TO after half an hour. Nothing is cancelled.
+
 `job report --save --mail` is what the node's daily timer runs (modules/job.sh):
 it keeps the report in ~/jobs/reports/ and mails it if
 ~/.config/login-node/report-mail.env names where to and through which account
@@ -217,7 +228,7 @@ download the results, stop. The stop is in a `finally`, cancel goes through the
 same path, and a sweep after every run stops any session of ours left without
 an owner. The exit code recorded is the command's own.
 """
-import argparse, concurrent.futures, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
+import argparse, concurrent.futures, datetime, fcntl, hashlib, html, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tarfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -259,11 +270,18 @@ LOST_GRACE = float(os.environ.get("JOB_LOST_GRACE", 30))                 # an ex
 START_GRACE = float(os.environ.get("JOB_START_GRACE", 120))              # no sign of life by then: the runner never began
 SILENT_LIMIT = float(os.environ.get("JOB_SILENT_LIMIT", 900))            # no new sign of life for so long: the runtime is lost
 FOLLOW_POLL = float(os.environ.get("JOB_FOLLOW_POLL", 30))
+MAIL = Path(os.environ.get("JOB_REPORT_MAIL", Path.home() / ".config" / "login-node" / "report-mail.env"))
 STORAGE = Path(os.environ.get("JOB_STORAGE", Path.home() / ".config" / "login-node" / "job-storage.env"))
 TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
 GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
 BALANCE_WARNING = float(os.environ.get("JOB_BALANCE_WARNING", 100))      # compute units; below it, say so
 TERMINAL = ("finished", "failed", "cancelled")
+IDLE_SHARE = 0.05                            # of a machine's CPUs: one that uses less is doing nothing
+IDLE_PULSES, IDLE_PULSES_TALKING = 3, 6     # so many of the runner's reports in a row (one every 5 minutes): silent, or still writing
+SILENT_MINUTES = 20                         # without any report from a runner: it, its machine or the connection is gone
+NO_MACHINE_MINUTES, LONG_WAIT_HOURS = 60, 8 # for a run whose turn has come, and for one in line
+DISK_FULL = 0.85
+NOTICE_PATIENCE = 30 * 60                   # seconds a notice of a stuck job waits for its agent before a person gets it
 OWNER = os.environ.get("JOB_OWNER") or None  # who is asking: a consumer's name, set once in its environment
 
 
@@ -1443,6 +1461,38 @@ def most_it_costs(meta: dict, runs: int) -> str | None:
             + ("; a spot machine can be taken back at any moment: --retry runs the job again, --on-demand avoids it" if meta["spot"] and not meta.get("retry") else ""))
 
 
+def contact_here() -> dict:
+    """Whom to tell about a job: as the workstation's `job` says it, or whoever runs this on the node itself."""
+    try:
+        return json.loads(os.environ["JOB_CONTACT"])
+    except (KeyError, ValueError):
+        pass
+    contact = {"host": os.uname().nodename.partition(".")[0], "folder": os.getcwd()}
+    if not os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return contact | {"kind": "user", "name": os.environ.get("USER")} | ({"mail": os.environ["JOB_MAIL"]} if os.environ.get("JOB_MAIL") else {})
+    contact.update(kind="agent", session=os.environ["CLAUDE_CODE_SESSION_ID"])
+    try:
+        contact["name"] = json.loads((Path.home() / ".claude" / "sessions" / f"{int(os.environ['CLAUDE_PID'])}.json").read_text())["name"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return contact
+
+
+def spec_of(run_or_array: str) -> dict:
+    """What was submitted: a run's spec, or an array's record."""
+    try:
+        return array_of(run_or_array) or json.loads((RUNS / run_or_array / "meta.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def who(spec: dict) -> str:
+    """The owner and, where the job says it, the agent or the person to ask about it."""
+    contact = spec.get("contact") or {}
+    name = contact.get("name") or (contact.get("session") or "")[:8]
+    return (spec.get("owner") or "no owner") + (f": {'agent' if contact.get('kind') == 'agent' else 'user'} {name!r} on {contact.get('host')}" if name else "")
+
+
 def submit(options) -> None:
     command = options.command[1:] if options.command[:1] == ["--"] else options.command
     if not command and not options.script:
@@ -1512,7 +1562,7 @@ def submit(options) -> None:
             "time_cap_minutes": options.time_cap, "bucket": bucket, "caches": caches,
             "data": data, "data_save": data_save, "require_cpu": options.require_cpu,
             "checkpoint_minutes": options.checkpoint or (GCE_CHECKPOINT if options.backend == "gce" else None),
-            "patch": bool(options.patch), "retry": options.retry}
+            "patch": bool(options.patch), "retry": options.retry, "contact": contact_here()}
     if options.backend == "gce":
         meta.update(spot=not options.on_demand, disk_gb=options.disk)
     if options.workers:         # the cap is a task's; the runtime lives on and takes the next one
@@ -1541,7 +1591,7 @@ def submit(options) -> None:
     if options.workers and not bucket:
         (ARRAYS / (run_id + ".pool")).mkdir()
     if options.array is not None:       # the member list exists before any member is queued, so before any can end
-        array_write({"id": run_id, "name": name, "owner": owner, "backend": options.backend, "tasks": options.array, "pack": options.pack,
+        array_write({"id": run_id, "name": name, "owner": owner, "contact": meta["contact"], "backend": options.backend, "tasks": options.array, "pack": options.pack,
                      **({"workers": len(packs), "bucket": bucket} if options.workers else {}), "members": [member["id"] for member in members]})
     for member in members[1:]:
         create_run(member, files)
@@ -2077,18 +2127,31 @@ def credit_command(options) -> None:
 def where(options) -> None:
     """One screen to choose a backend by: what is free now, who is in line, what it costs."""
     def doing(run_id: str) -> str:
-        state = state_of(run_id)
-        try:
-            meta = json.loads((RUNS / run_id / "meta.json").read_text())
-        except (OSError, ValueError):
+        meta = spec_of(run_id)
+        if not meta:
             return run_id
         # The time cap counts from when there is a machine, not from when the run began to wait for one.
         machine = RUNS / run_id / ("instance" if meta["backend"] == "gce" else "pid")
         if not machine.exists():
-            return f"{run_id} ({state.get('owner') or 'no owner'}, {machine_of(meta)}, no machine yet)"
+            return f"{run_id} ({who(meta)}; {machine_of(meta)}, no machine yet)"
         since = f", {(time.time() - machine.stat().st_mtime) / 60:.0f} min"
         cap = f" of at most {meta['time_cap_minutes']:g}" if meta.get("time_cap_minutes") else ", no cap"
-        return f"{run_id} ({state.get('owner') or 'no owner'}, {machine_of(meta)}{since}{cap})"
+        beats = pulses(run_id)
+        use = f", uses {beats[-1]['busy']:g} of {beats[-1]['cpus']} CPUs" if beats and beats[-1].get("busy") is not None else ""
+        return f"{run_id} ({who(meta)}; {machine_of(meta)}{since}{cap}{use})"
+
+    def in_line(run_ids: list[str]) -> None:
+        """Who waits, in the order they will come up; an array's runs that follow each other are one line."""
+        groups: list[list] = []
+        for run_id in run_ids:
+            meta = spec_of(run_id)
+            name = (meta.get("array") or {}).get("id") or run_id
+            if groups and groups[-1][0] == name:
+                groups[-1][1] += 1
+            else:
+                groups.append([name, 1, meta])
+        for name, count, meta in groups:
+            print(f"         in line: {name}" + (f", {count} runs" if count > 1 else "") + f" ({who(meta)}; {machine_of(meta) if meta else '?'})")
 
     facts: dict = {}
     for group in ("colab", "gce"):
@@ -2113,12 +2176,14 @@ def where(options) -> None:
           + (f"; {colab['balance']:g} compute units left" if "balance" in colab else ""))
     for run_id in colab["started"]:
         print("         " + doing(run_id))
+    in_line(colab["waiting"])
     if not configured:
         print("gce    not configured on this node")
         return
     print(f"gce    {len(gce['started'])} running, {len(gce['waiting'])} in line for CPUs; {gce['cpus_free']} CPUs free ({gce['c3_free']} of them c3); {credit_line(gce['credit'])}")
     for run_id in gce["started"]:
         print("         " + doing(run_id))
+    in_line(gce["waiting"])
     prices_now = [f"{name} ${cost:.2f}" for name in ("c3-standard-4", "c3-standard-8", "c3-highcpu-22", "c3d-standard-8", "e2-standard-8") if (cost := dollars_an_hour(name))]
     if prices_now:
         print("       spot, an hour: " + ", ".join(prices_now) + "  (all: `job machines`)")
@@ -2347,7 +2412,7 @@ def last_words(run_or_array: str, state: dict, lines: int) -> None:
     if state["state"] != "failed" or not lines:
         return
     if not state.get("array"):
-        print("\n".join(log_lines(run_or_array)[-lines:]), file=sys.stderr)
+        print("\n".join([line for line in log_lines(run_or_array) if not line.startswith("[job] pulse ")][-lines:]), file=sys.stderr)
         return
     failed = [task for task in task_lines(run_or_array) if task.get("state") == "failed"]
     for task in failed[:20]:
@@ -2363,6 +2428,7 @@ def wait(options) -> None:
     if not is_array and not (RUNS / options.id).is_dir():
         sys.exit(f"job wait: no run or array {options.id}")
     while True:
+        (ARRAYS / (options.id + ".waited") if is_array else RUNS / options.id / "waited").touch()      # who waits need not be told (see `job health`)
         if is_array:
             path = ARRAYS / (options.id + ".state.json")
             state = json.loads(path.read_text()) if path.exists() else {}
@@ -2399,7 +2465,46 @@ def usage(options) -> None:
         print(f"{day}  {units:8.3f} compute units used by runs")
 
 
-def report_text(day: str) -> str:
+def number_columns(headers: tuple, rows: list[tuple]) -> list[bool]:
+    return [bool(rows) and all(re.fullmatch(r"\$?[\d.]+", str(row[column])) for row in rows) for column in range(len(headers))]
+
+
+def as_text(blocks: list[tuple]) -> str:
+    """A report's blocks for a terminal: ("title", TEXT), ("text", TEXT) or ("table", HEADERS, ROWS, TOTAL or None)."""
+    said = []
+    for kind, *block in blocks:
+        if kind != "table":
+            said += [block[0], ""]
+            continue
+        rows = [[str(cell) for cell in row] for row in [block[0], *block[1], *([block[2]] if block[2] else [])]]
+        widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
+        numbers = number_columns(block[0], block[1])
+        said += ["  " + "  ".join(cell.rjust(width) if number else cell.ljust(width) for cell, width, number in zip(row, widths, numbers)).rstrip() for row in rows] + [""]
+    return "\n".join(said)
+
+
+def as_html(blocks: list[tuple]) -> str:
+    """The same blocks for a mail. Mail programs read styles only where they stand, so each element carries its own."""
+    font = "font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;"
+    said = []
+    for kind, *block in blocks:
+        if kind == "title":
+            said.append(f'<h2 style="{font}font-size:{20 if not said else 16}px;margin:{0 if not said else 28}px 0 8px">{html.escape(block[0])}</h2>')
+        elif kind == "text":
+            said.append(f'<p style="{font}font-size:14px;line-height:1.5;margin:8px 0">{html.escape(block[0])}</p>')
+        else:
+            headers, rows, total = block
+            numbers = number_columns(headers, rows)
+
+            def line(cells, tag: str, style: str) -> str:
+                return "<tr>" + "".join(f'<{tag} style="{font}font-size:13px;padding:6px 12px;vertical-align:top;text-align:{"right" if number else "left"};{"white-space:nowrap;" if number else ""}{style}">{html.escape(str(cell))}</{tag}>'
+                                        for cell, number in zip(cells, numbers)) + "</tr>"
+            said.append('<table cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:8px 0">' + line(headers, "th", "border-bottom:2px solid #888;")
+                        + "".join(line(row, "td", "border-bottom:1px solid #ddd;") for row in rows) + (line(total, "td", "font-weight:bold;") if total else "") + "</table>")
+    return '<div style="max-width:900px">' + "\n".join(said) + "</div>"
+
+
+def report_blocks(day: str) -> list[tuple]:
     """One day of runs, for a person: who ran what, what it cost, what went wrong for reasons not the job's own."""
     last: dict[str, dict] = {}
     if EVENTS.exists():
@@ -2408,7 +2513,7 @@ def report_text(day: str) -> str:
             if event.get("state") in TERMINAL and "backend" in event and not event.get("array") and event["time"][:10] == day:
                 last[event["id"]] = event           # a run's last word: a cancelled run may have said "failed" first
     owners: dict[str, dict] = {}
-    waits, waited, hours, lines = 0, [], {}, []
+    waited, kinds, lost = {}, {}, []
     for run_id, event in last.items():
         row = owners.setdefault(event.get("owner") or "(no owner)", {"runs": 0, "finished": 0, "failed": 0, "cancelled": 0, "lost": 0, "units": 0.0, "hours": 0.0, "machine_hours": 0.0, "dollars": 0.0})
         row["runs"] += 1
@@ -2422,7 +2527,9 @@ def report_text(day: str) -> str:
                 event["dollars"] = event.get("machine_hours", 0) * (dollars_an_hour(event.get("machine"), event.get("spot", True), 50) or 0)
             row["dollars"] += event["dollars"]
             kind = f"{event.get('machine')}{'' if event.get('spot', True) else ' on demand'}"
-            hours[kind] = hours.get(kind, 0) + event.get("machine_hours", 0)
+            spent = kinds.setdefault(kind, [0.0, 0.0])
+            spent[0] += event.get("machine_hours", 0)
+            spent[1] += event["dollars"]
         try:        # refused allocations are at the head of a run's log
             with open(RUNS / run_id / "log", "rb") as stream:
                 head = stream.read(256 * 1024)
@@ -2430,34 +2537,268 @@ def report_text(day: str) -> str:
         except OSError:
             refused = 0
         if refused:
-            waits += refused
-            waited.append(f"{run_id} ({refused})")
+            waited.setdefault(event.get("owner") or "(no owner)", []).append(refused)
         if event.get("infrastructure"):
-            lines.append(f"  {run_id}: {event.get('note', '')}" + (f"; retried as {event['retried_as']}" if event.get("retried_as") else ""))
-    text = [f"Jobs that ended on {day}", ""]
+            lost.append((run_id, event.get("note") or "", (event.get("retried_as") or event.get("continued_as") or "no").replace(run_id, "...")))
+    blocks: list[tuple] = [("title", f"Jobs that ended on {day}")]
     if not last:
-        return "\n".join(text + ["No run ended that day."]) + "\n"
-    text.append(f"{'owner':16} {'runs':>5} {'ok':>5} {'failed':>7} {'cancelled':>10} {'lost':>5} {'run hours':>10} {'Colab units':>12} {'GCE hours':>10} {'GCE $':>8}")
-    for owner, row in sorted(owners.items()):
-        text.append(f"{owner:16} {row['runs']:>5} {row['finished']:>5} {row['failed']:>7} {row['cancelled']:>10} {row['lost']:>5} {row['hours']:>10.1f} "
-                    f"{row['units']:>12.2f} {row['machine_hours']:>10.2f} {row['dollars']:>8.3f}")
-    total = {key: sum(row[key] for row in owners.values()) for key in ("runs", "finished", "failed", "cancelled", "lost", "hours", "units", "machine_hours", "dollars")}
-    text.append(f"{'all':16} {total['runs']:>5} {total['finished']:>5} {total['failed']:>7} {total['cancelled']:>10} {total['lost']:>5} {total['hours']:>10.1f} "
-                f"{total['units']:>12.2f} {total['machine_hours']:>10.2f} {total['dollars']:>8.3f}")
-    text += ["", "\"failed\" counts every run that did not end with exit code 0; \"lost\" are those among them that failed for a reason",
-             "not the job's own (a runtime or a transfer lost, an allocation refused)."]
+        return blocks + [("text", "No run ended that day.")]
+    total = {key: sum(row[key] for row in owners.values()) for key in next(iter(owners.values()))}
+    blocks.append(("text", f"{total['runs']} runs: {total['finished']} finished, {total['failed']} failed, {total['cancelled']} cancelled. "
+                   f"Compute Engine ${total['dollars']:.2f}; Colab {total['units']:.1f} units."))
+
+    def cells(owner: str, row: dict) -> tuple:
+        return (owner, row["runs"], row["finished"], row["failed"], row["cancelled"], row["lost"], f"{row['hours']:.1f}", f"{row['units']:.1f}", f"{row['machine_hours']:.1f}", f"${row['dollars']:.2f}")
+    blocks += [("table", ("owner", "runs", "ok", "failed", "cancelled", "lost", "run hours", "Colab units", "GCE hours", "GCE cost"),
+                [cells(*pair) for pair in sorted(owners.items())], cells("all", total)),
+               ("text", "Failed: every run that did not end with exit code 0. Lost: those among them that failed for a reason not the job's own.")]
+    used = sorted(((kind, spent) for kind, spent in kinds.items() if spent[0] >= 0.005), key=lambda pair: -pair[1][1])
+    if used:
+        blocks += [("title", "Compute Engine machines"), ("table", ("machine", "hours", "cost"), [(kind, f"{spent[0]:.1f}", f"${spent[1]:.2f}") for kind, spent in used], None),
+                   ("text", "At list price, for the time each run had its machine. What was charged is in the project's billing report, label purpose=job.")]
+    if lost:
+        blocks += [("title", "Runs lost for a reason not their own"), ("table", ("run", "what happened", "repeated as"), lost[:30], None)]
+        if len(lost) > 30:
+            blocks.append(("text", f"And {len(lost) - 30} more."))
+    if waited:
+        blocks += [("title", "Machines refused and asked for again"),
+                   ("table", ("owner", "runs that had to wait", "refusals"), [(owner, len(counts), sum(counts)) for owner, counts in sorted(waited.items())], None)]
+    left = []
     try:
         balance = json.loads((JOBS / "balance.json").read_text())
-        text += ["", f"Colab balance: {balance['balance']:g} compute units (as of {balance['time'][:16]})" + (" -- " + low_balance(balance["balance"]) if low_balance(balance["balance"]) else "")]
+        left.append(f"Colab: {balance['balance']:g} compute units (as of {balance['time'][:16].replace('T', ' ')})." + (" " + low_balance(balance["balance"]) if low_balance(balance["balance"]) else ""))
     except (OSError, ValueError, KeyError):
         pass
-    if hours:
-        text += ["", "Compute Engine machine hours: " + ", ".join(f"{kind} {amount:.2f}" for kind, amount in sorted(hours.items()))
-                 + " (dollars are at list price for the time each run held its machine; what was charged is in the project's billing report, label purpose=job)"]
-    text += ["", f"Allocations refused and asked again: {waits}" + (" -- " + ", ".join(waited[:12]) if waited else "")]
-    if lines:
-        text += ["", "Runs lost for a reason not their own:"] + lines[:30]
-    return "\n".join(text) + "\n"
+    if credit():
+        left.append("Compute Engine: " + credit_line(credit()) + ".")
+    if left:
+        blocks += [("title", "What is left"), *(("text", line) for line in left)]
+    return blocks
+
+
+def send_mail(subject: str, text: str, to: str | None = None, page: str | None = None) -> None:
+    """Where to send it, and through which mail account, is the node's own business: REPORT_TO, SMTP_HOST, SMTP_USER
+    and SMTP_PASSWORD in a file only the login user reads."""
+    import smtplib
+    from email.message import EmailMessage
+    mail = dict(line.split("=", 1) for line in MAIL.read_text().splitlines() if "=" in line and not line.startswith("#"))
+    message = EmailMessage()
+    message["Subject"], message["From"], message["To"] = subject, mail["SMTP_USER"], to or mail["REPORT_TO"]
+    message.set_content(text)
+    if page:
+        message.add_alternative(page, subtype="html")
+    with smtplib.SMTP(mail.get("SMTP_HOST", "smtp.gmail.com"), int(mail.get("SMTP_PORT", 587)), timeout=60) as server:
+        server.starttls()
+        server.login(mail["SMTP_USER"], mail["SMTP_PASSWORD"])
+        server.send_message(message)
+
+
+def pulses(run_id: str) -> list[dict]:
+    """What the runner last said of its machine's use, oldest first (see Pulse in lib/job_runner.py)."""
+    found = []
+    for line in log_lines(run_id):
+        if line.startswith("[job] pulse "):
+            try:
+                found.append(json.loads(line[len("[job] pulse "):]))
+            except ValueError:
+                pass            # cut in the middle
+    return found
+
+
+def trouble_of(run_id: str, meta: dict, waiting: bool) -> tuple[str, str] | None:
+    """What is wrong with a run that has not ended, if anything: a word for it and a sentence."""
+    run, now = RUNS / run_id, time.time()
+
+    def minutes(name: str) -> float | None:
+        return (now - (run / name).stat().st_mtime) / 60 if (run / name).exists() else None
+    if waiting:
+        since = minutes("meta.json") or 0
+        return ("waits", f"it has been in line for {since / 60:.0f} hours") if since > LONG_WAIT_HOURS * 60 else None
+    machine, up = machine_of(meta), minutes("instance" if meta["backend"] == "gce" else "pid")
+    if up is None:
+        since = minutes("pid") or 0
+        return ("no-machine", f"its turn came {since:.0f} minutes ago and Google has given it no {machine} yet") if since > NO_MACHINE_MINUTES else None
+    beats, cap = pulses(run_id), meta.get("time_cap_minutes")
+    if beats:
+        age = (now - beats[-1]["time"]) / 60
+        if age > SILENT_MINUTES:
+            return "silent", f"nothing was heard of its {machine} for {age:.0f} minutes; the machine or the connection to it may be lost"
+
+        def idle(beat: dict) -> bool:
+            return beat.get("busy") is not None and beat["busy"] < IDLE_SHARE * beat["cpus"] and (beat.get("gpu_percent") or 0) < 5
+        row = 0
+        for beat in reversed(beats):
+            if not idle(beat):
+                break
+            row += 1
+        quiet = beats[-1]["quiet"] / 60
+        if row >= IDLE_PULSES_TALKING or (row >= IDLE_PULSES and quiet >= 5 * (IDLE_PULSES - 1)):
+            return "idle", (f"its {machine} has been up for {up:.0f} minutes and used {beats[-1]['busy']:g} of {beats[-1]['cpus']} CPUs in the last {row * 5}; "
+                            + (f"it has written nothing for {quiet:.0f} minutes" if quiet >= 10 else "it still writes output"))
+    elif up > SILENT_MINUTES + 10 and meta.get("contact") and (minutes("log") or 0) > SILENT_MINUTES:      # a run of before there was a pulse says none
+        return "silent", f"its {machine} has been up for {up:.0f} minutes and its job has reported nothing"
+    if cap and up > cap + 25:
+        return "over-cap", f"it has run for {up:.0f} minutes and its cap is {cap:g}"
+    return None
+
+
+def system_troubles() -> list[tuple[str, str]]:
+    """What is wrong with the machinery itself."""
+    found = []
+    try:
+        answer = json.loads(pueue("status", "--json"))
+        found += [(f"paused-{name}", f"the queue's group {name} is paused: nothing in it starts") for name, group in answer["groups"].items()
+                  if name in ("colab", GCE_GROUP) and str(group["status"]).lower() != "running"]
+    except Exception as error:
+        return [("queue", f"the queue does not answer: no job can start or end ({str(error)[:120]})")]
+    disk = shutil.disk_usage(JOBS)
+    if disk.used / disk.total > DISK_FULL:
+        found.append(("disk", f"the node's disk is {disk.used / disk.total:.0%} full ({disk.free >> 30} GB left); ~/jobs/runs holds the results of old runs"))
+    looked = JOBS / "dispatch.lock"
+    if looked.exists() and time.time() - looked.stat().st_mtime > 900:
+        found.append(("dispatch", "nobody has looked at the line for Compute Engine for 15 minutes: is job-dispatch.timer running?"))
+    try:
+        warning = low_balance(json.loads((JOBS / "balance.json").read_text())["balance"])
+        found += [("balance", warning)] if warning else []
+    except (OSError, ValueError, KeyError):
+        pass
+    if storage().get("JOB_BUCKET_ACCOUNT"):
+        status, body = cloud("GET", f"https://compute.googleapis.com/compute/v1/projects/{project()}/aggregated/instances?filter=labels.purpose%3Djob&returnPartialSuccess=true")
+        if status != 200:
+            found.append(("google", f"Compute Engine does not answer this node (HTTP {status})"))
+        else:
+            ours = {instance_name(path.parent.name): path.parent.name for path in RUNS.glob("*/instance")}
+            for zone in json.loads(body).get("items", {}).values():
+                for machine in zone.get("instances", []):
+                    run_id = ours.get(machine["name"])
+                    made = datetime.datetime.fromisoformat(machine["creationTimestamp"]).timestamp()
+                    if time.time() - made > 1800 and (run_id is None or state_of(run_id).get("state") in TERMINAL):
+                        found.append((f"leftover-{machine['name']}", f"the machine {machine['name']} is up and no run here uses it; `job sweep --unknown` deletes it"))
+    return found
+
+
+def troubles() -> list[dict]:
+    """Everything that looks wrong now: of the machinery, then of each run that has not ended."""
+    found = [{"id": None, "what": what, "why": why} for what, why in system_troubles()]
+    if any(item["what"] == "queue" for item in found):
+        return found
+    for group in ("colab", "gce"):
+        for waiting, tasks in enumerate(queue_of(group)):
+            for task in tasks:
+                meta = spec_of(task["id"])
+                wrong = trouble_of(task["id"], meta, bool(waiting)) if meta else None
+                if wrong:
+                    found.append({"id": task["id"], "what": wrong[0], "why": wrong[1], "owner": meta.get("owner"), "contact": meta.get("contact")})
+    return found
+
+
+def health(options) -> None:
+    """What looks wrong, and how busy each machine is. Changes nothing. Exit code 1 if there is something to look at."""
+    found = troubles()
+    if options.json:
+        print(json.dumps(found, indent=1))
+        sys.exit(1 if found else 0)
+    for item in found:
+        print(f"{item['what']:11} " + (f"{item['id']} ({who(item)}): " if item["id"] else "") + item["why"])
+    if not found:
+        print("nothing looks wrong")
+    for group in ("colab", "gce"):
+        for task in queue_of(group)[0]:
+            beats, meta = pulses(task["id"]), spec_of(task["id"])
+            if not beats or not meta:
+                print(f"{'':11} {task['id']}: no report of its CPU use yet")
+                continue
+            hour = [beat["busy"] for beat in beats[-12:] if beat.get("busy") is not None]
+            free = beats[-1].get("memory_free_mb")
+            print(f"{'':11} {task['id']}: {sum(hour) / len(hour) if hour else 0:.1f} of {beats[-1]['cpus']} CPUs over the last {len(hour) * 5} minutes"
+                  + (f", {free / 1024:.0f} GB of memory free" if free else "") + f", last output {beats[-1]['quiet'] / 60:.0f} minutes before the last report")
+    sys.exit(1 if found else 0)
+
+
+def tell(notice: dict) -> bool:
+    """Push a notice to whom it is for. An agent whose session is on this machine is written to in its inbox, which wakes it.
+    A person gets a mail. False if that did not work: the notice then stays in the outbox, for another call or a relay."""
+    contact = notice.get("contact") or {}
+    if contact.get("kind") == "agent":
+        for file in (Path.home() / ".claude" / "sessions").glob("*.json"):
+            try:
+                session = json.loads(file.read_text())
+                if session.get("sessionId") != contact.get("session"):
+                    continue
+                with socket.socket(socket.AF_UNIX) as inbox:
+                    inbox.settimeout(5)
+                    inbox.connect(session["messagingSocketPath"])
+                    inbox.sendall((json.dumps({"type": "user", "message": {"role": "user", "content": notice["text"]}}) + "\n").encode())
+                return True
+            except (OSError, ValueError, KeyError):
+                continue
+        if not notice["stuck"] or time.time() - notice["made"] < NOTICE_PATIENCE:
+            return False
+    elif not contact and not notice["stuck"]:
+        return True                 # a run of before jobs said whom to tell: its end is in the report
+    try:
+        send_mail(f"Login node: {notice['subject']}", notice["text"] + (f"\n\nIts agent was not reached: {who(notice)}.\n" if contact.get("kind") == "agent" else "\n"), contact.get("mail"))
+        return True
+    except Exception:
+        return False
+
+
+def check(options) -> None:
+    """The node's timer calls this every five minutes: whoever a trouble is for is told of it once, when it begins.
+    Also of a job that failed, unless somebody is waiting for it with `job wait`. It cancels and restarts nothing."""
+    outbox, kept = JOBS / "notices", JOBS / "health.json"
+    (outbox / "sent").mkdir(parents=True, exist_ok=True)
+    with open(JOBS / "health.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            before = json.loads(kept.read_text())
+        except (OSError, ValueError):
+            before = {"known": {}, "read": EVENTS.stat().st_size if EVENTS.exists() else 0}
+        now, known, number = time.time(), {}, 0
+
+        def post(subject: str, text: str, stuck: bool, owner=None, contact=None) -> None:
+            nonlocal number
+            number += 1
+            notice = {"made": now, "subject": subject, "stuck": stuck, "owner": owner, "contact": contact,
+                      "text": f"[automatic notice of the login node, {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))}] {text}"}
+            (outbox / f"{now:.0f}-{number}.json").write_text(json.dumps(notice, indent=1) + "\n")
+        for item in troubles():
+            key = f"{item['id']} {item['what']}"
+            known[key] = before["known"].get(key, now)
+            if key in before["known"]:
+                continue
+            if item["id"]:
+                post(f"{item['id']} looks stuck ({item['what']})", f"Your job {item['id']} may need a look: {item['why']}. See `job log {item['id']}` and `job peek {item['id']}`; "
+                     f"`job cancel {item['id']}` ends it. Nothing was cancelled.", True, item.get("owner"), item.get("contact"))
+            else:
+                post(item["what"], item["why"] + ". See `job health`.", True)
+        read = before["read"]
+        if EVENTS.exists():
+            with open(EVENTS, "rb") as stream:
+                stream.seek(read if read <= EVENTS.stat().st_size else 0)
+                fresh = stream.read()
+            fresh = fresh[:fresh.rfind(b"\n") + 1]
+            read = (read if read <= EVENTS.stat().st_size else 0) + len(fresh)
+            for line in fresh.splitlines():
+                try:
+                    event = json.loads(line)
+                    spec = spec_of(event["id"])
+                    ended = datetime.datetime.strptime(event["time"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+                except (ValueError, KeyError):
+                    continue
+                if event["state"] != "failed" or not spec or (spec.get("array") and not event.get("array")) or event.get("retried_as"):
+                    continue
+                waited = ARRAYS / (event["id"] + ".waited") if event.get("array") else RUNS / event["id"] / "waited"
+                if waited.exists() and waited.stat().st_mtime > ended - 30:
+                    continue
+                said = (f"{len(event['failed'])} of its {event['tasks']} tasks failed" if event.get("array") else
+                        f"exit {event.get('exit_code')}" + (f" in {event['failed_stage']}" if event.get("failed_stage") else "") + (f"; {event['note']}" if event.get("note") else ""))
+                post(f"{event['id']} failed", f"Your job {event['id']} failed: {said}. See `job status {event['id']} --tasks` and `job log`.", False, spec.get("owner"), spec.get("contact"))
+        kept.write_text(json.dumps({"known": known, "read": read}) + "\n")
+        for file in sorted(outbox.glob("*.json")):
+            notice = json.loads(file.read_text())
+            if tell(notice) or now - notice["made"] > 86400:
+                file.replace(outbox / "sent" / file.name)
 
 
 def report(options) -> None:
@@ -2465,30 +2806,17 @@ def report(options) -> None:
     day = options.day or time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
     if (JOBS / "prices.json").exists():
         prices()            # a node that keeps a price list keeps it fresh here, once a day
-    text = report_text(day)
+    blocks = report_blocks(day)
+    text = as_text(blocks)
     sys.stdout.write(text)
     if options.save:
         (JOBS / "reports").mkdir(exist_ok=True)
         (JOBS / "reports" / (day + ".txt")).write_text(text)
     if options.mail:
-        # Where to send it, and through which mail account, is the node's own business:
-        # REPORT_TO, SMTP_HOST, SMTP_USER and SMTP_PASSWORD in a file only the login user reads.
-        path = Path(os.environ.get("JOB_REPORT_MAIL", Path.home() / ".config" / "login-node" / "report-mail.env"))
         try:
-            mail = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line and not line.startswith("#"))
-            import smtplib
-            from email.message import EmailMessage
-            message = EmailMessage()
-            message["Subject"], message["From"], message["To"] = f"Jobs on {day}", mail["SMTP_USER"], mail["REPORT_TO"]
-            message.set_content(text)
-            with smtplib.SMTP(mail.get("SMTP_HOST", "smtp.gmail.com"), int(mail.get("SMTP_PORT", 587)), timeout=60) as server:
-                server.starttls()
-                server.login(mail["SMTP_USER"], mail["SMTP_PASSWORD"])
-                server.send_message(message)
-        except OSError as error:
-            sys.exit(f"job report: not mailed ({error}); the mail settings go in {path}")
-        except KeyError as error:
-            sys.exit(f"job report: not mailed: {path} lacks {error}")
+            send_mail(f"Jobs on {day}", text, page=as_html(blocks))
+        except (OSError, KeyError) as error:
+            sys.exit(f"job report: not mailed ({error!r}); the mail settings go in {MAIL}")
 
 
 def watch(options) -> None:
@@ -2545,6 +2873,8 @@ def main() -> None:
     w = commands.add_parser("sweep"); w.set_defaults(action=sweep); w.add_argument("--unknown", action="store_true")
     d = commands.add_parser("_died"); d.set_defaults(action=died)
     d.add_argument("id"); d.add_argument("result"); d.add_argument("exit_code")
+    p = commands.add_parser("health"); p.set_defaults(action=health); p.add_argument("--json", action="store_true")
+    commands.add_parser("_check").set_defaults(action=check)
     commands.add_parser("_dispatch").set_defaults(action=dispatch)
     r = commands.add_parser("_run"); r.set_defaults(action=run); r.add_argument("id")
     options = parser.parse_args()

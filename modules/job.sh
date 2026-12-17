@@ -54,8 +54,29 @@ OnUnitInactiveSec=1min
 [Install]
 WantedBy=timers.target
 UNIT
+# Every five minutes: is a job stuck, or the queue itself? Whoever it concerns is told (see check in bin/job).
+cat > "$HOME/.config/systemd/user/job-health.service" <<UNIT
+[Unit]
+Description=Look for stuck jobs and tell their owners
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/job _check
+UNIT
+cat > "$HOME/.config/systemd/user/job-health.timer" <<UNIT
+[Unit]
+Description=Look for stuck jobs and tell their owners
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl --user daemon-reload
-systemctl --user enable --now job-dispatch.timer
+systemctl --user enable --now job-dispatch.timer job-health.timer
 systemctl --user enable --now job-report.timer
 
 "$HOME/.local/bin/job" ls >/dev/null && echo "job installed: $(readlink "$HOME/.local/bin/job")"

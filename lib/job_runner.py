@@ -37,6 +37,7 @@ from pathlib import Path
 CHUNK = 64 << 20         # a cache kept on the node travels in pieces: one large transfer to or from a runtime times out
 TIMED_OUT = 124          # the exit code `timeout` uses, for a job stopped by its time cap
 WRONG_MACHINE = 75       # EX_TEMPFAIL: the machine is not the kind the job required
+PULSE_MINUTES = float(os.environ.get("JOB_PULSE_MINUTES", 5))
 POOL_LOOK = float(os.environ.get("JOB_POOL_LOOK", 60))         # seconds between two looks for tasks of a shared queue, when there was none
 POOL_SILENT = float(os.environ.get("JOB_POOL_SILENT", 900))    # a bucket that says nothing for so long ends a runtime that has nothing to do
 # What a notebook kernel sets for itself and a job's own Python must not inherit: a plotting
@@ -103,7 +104,49 @@ class Sampler(threading.Thread):
             self.highest_load = max(self.highest_load, os.getloadavg()[0])
 
 
+class Pulse(threading.Thread):
+    """Says in the log, every PULSE_MINUTES, what the machine is doing: the node sees the log of a job wherever it runs, so
+    `job health` can tell one that works in silence from one that does nothing. `quiet` is for how long the job has
+    neither written a line nor touched a file of its output."""
+    spoke = time.time()
+
+    def __init__(self, out: Path):
+        super().__init__(daemon=True)
+        self.out, self.stop, self.before, self.gpu = out, threading.Event(), self.ticks(), shutil.which("nvidia-smi")
+
+    @staticmethod
+    def ticks() -> tuple[int, int]:
+        """Busy and total processor time since the machine started, in the kernel's units."""
+        times = [int(word) for word in text("/proc/stat").partition("\n")[0].split()[1:9]] or [0] * 8
+        return sum(times) - times[3] - times[4], sum(times)         # less idle and waiting for a disk
+
+    def beat(self) -> str:
+        now = self.ticks()
+        busy, whole = now[0] - self.before[0], now[1] - self.before[1]
+        self.before = now
+        newest = Pulse.spoke
+        for path in self.out.rglob("*"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                pass
+        said = {"time": round(time.time()), "busy": round(busy / whole * (os.cpu_count() or 1), 2) if whole else None, "cpus": os.cpu_count(),
+                "memory_free_mb": memory_available(), "quiet": max(0, round(time.time() - newest))}
+        if self.gpu:
+            listed = subprocess.run([self.gpu, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=60)
+            said["gpu_percent"] = max((int(line) for line in listed.stdout.split() if line.isdigit()), default=None)
+        return "[job] pulse " + json.dumps(said) + "\n"
+
+    def run(self) -> None:
+        while not self.stop.wait(PULSE_MINUTES * 60):
+            try:
+                print(self.beat(), end="", flush=True)
+            except Exception:
+                pass                # the next one may do better
+
+
 def show(line: str) -> None:
+    Pulse.spoke = time.time()
     print(line, end="", flush=True)
 
 
@@ -610,6 +653,8 @@ def main() -> None:
 
     sampler, checkpointing = Sampler(root, out), threading.Event()
     sampler.start()
+    pulse = Pulse(out)
+    pulse.start()
     if spec.get("checkpoint_minutes") and spec.get("bucket"):
         threading.Thread(target=checkpoints, args=(root, spec, out, checkpointing), daemon=True).start()
     restore_caches(root, spec, caches, result)
@@ -684,6 +729,7 @@ def main() -> None:
         result["records"][command] = (done.stdout + done.stderr).strip()
 
     sampler.stop.set()
+    pulse.stop.set()
     checkpointing.set()
     memory = result["machine"]["memory_mb"]
     result["peak"] = {"memory_used_mb": memory - sampler.least_available if memory and sampler.least_available is not None else None,
