@@ -45,11 +45,12 @@ $JOB_MAIL for a person. --worktree DIR runs a working tree as it is now, committ
 
 The tree and its index are left untouched: the diff is made with a temporary
 index. Files git ignores are not part of it, nor are untracked links that
-point outside the tree; the untracked files that do travel are listed.
+point outside the tree; the untracked files that do travel are listed. One that
+looks private (.env, a key, a shell's history) stops the submission.
 """
 from __future__ import annotations      # macOS's own python3 is 3.9
 
-import getpass, json, os, shlex, shutil, socket, subprocess, sys, tempfile
+import getpass, json, os, re, shlex, shutil, socket, subprocess, sys, tempfile
 from pathlib import Path
 
 REMOTE = 'export PATH=$HOME/.local/bin:$PATH XDG_RUNTIME_DIR=/run/user/$(id -u); '
@@ -97,6 +98,11 @@ def git(tree: Path, *arguments: str, environment: dict | None = None, binary: bo
     return done.stdout if binary else done.stdout.decode().strip()
 
 
+# What a patch never takes from an untracked file by itself: it would publish it to the node, the bucket and a runtime.
+PRIVATE = re.compile(r"(^|/)(\.(env(\..+)?|netrc|npmrc|pypirc|pgpass|viminfo|git-credentials|claude\.json|credentials\.json|[a-z_]*history|bashrc|zshrc|profile)"
+                     r"|(\.ssh|\.aws|\.gnupg|\.claude|\.config|\.kube|\.docker)/.+|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?|.+\.(pem|p12|pfx|keystore))$")
+
+
 def worktree(tree: Path, repo: str | None, rev: str | None) -> tuple[str, str, bytes]:
     """The repository, the pushed revision and the patch that together are this working tree."""
     tree = Path(git(tree, "rev-parse", "--show-toplevel"))
@@ -126,6 +132,10 @@ def worktree(tree: Path, repo: str | None, rev: str | None) -> tuple[str, str, b
             git(tree, "rm", "--cached", "--quiet", "--", *outside, environment=environment)
             print("job: left out, links to outside the tree: " + " ".join(outside), file=sys.stderr)
         travelling = [name for name in untracked if name not in outside]
+        private = [name for name in travelling if PRIVATE.search(name)]
+        if private:
+            sys.exit("job: nothing was submitted: these untracked files look private and would travel with the patch: " + " ".join(private[:20])
+                     + (" ..." if len(private) > 20 else "") + "\njob: remove them or have git ignore them; `git add` one that is meant to travel")
         if travelling:
             print(f"job: {len(travelling)} untracked file{'s' * (len(travelling) > 1)} travel{'s' * (len(travelling) == 1)} with the patch: "
                   + " ".join(travelling[:20]) + (" ..." if len(travelling) > 20 else ""), file=sys.stderr)
@@ -280,6 +290,8 @@ def data_put(arguments: list[str]) -> int:
 def fetch(arguments: list[str]) -> int:
     if not arguments:
         sys.exit("job fetch: which ID?")
+    if arguments[0].startswith("-") or len(arguments) > 2:
+        sys.exit("job fetch ID [DEST]: copies a run's, an array's or a task's results into DEST/ID (DEST: job-results)")
     run_id, destination = arguments[0], Path(arguments[1] if len(arguments) > 1 else "job-results")
     listed = ssh(f"{COMMAND} _pull {shlex.quote(run_id)}", capture=True)
     sys.stderr.write(listed.stderr)
@@ -287,6 +299,9 @@ def fetch(arguments: list[str]) -> int:
     folders = []
     for line in listed.stdout.splitlines():
         source, _, place = line.partition("\t")
+        # An empty or odd source would be the node's home folder to rsync: copy only what is a run's.
+        if not re.fullmatch(r"/[^\t]*/runs/[^/]+/.*", source) or not place.strip("/") or ".." in (source + "/" + place).split("/"):
+            sys.exit(f"job fetch: the node answered {line[:200]!r}, which is no run's folder; nothing more is copied")
         target = destination / place
         target.mkdir(parents=True, exist_ok=True)
         code |= subprocess.run(["rsync", "-a", *(word for name in ("/upload.*", "/patch", "/meta.json", "/pueue-task", "/pid", "/token", "/instance", "/live",

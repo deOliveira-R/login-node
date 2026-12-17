@@ -2005,6 +2005,8 @@ def pull(options) -> None:
     """For `job fetch` on a workstation: where each thing it should copy lies on this node and where it goes there, a
     line each. What a run that is still going has written so far is first brought here from its runtime."""
     name, task = options.id, None
+    if not re.fullmatch(r"\d{8}-\d{6}-[\w.-]+", name):         # "..", say, is a folder too
+        sys.exit(f"job fetch: {name!r} is not the ID of a run, an array or a task")
     if not array_of(name) and not (RUNS / name).is_dir():        # ID-tN, a task inside a pack
         name, _, task = name.rpartition("-t")
         array = array_of(name) if task.isdigit() else None

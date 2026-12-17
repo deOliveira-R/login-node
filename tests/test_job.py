@@ -126,7 +126,7 @@ class Basics(JobCase):
         self.run_job("--owner", "carol", "--", "true")
         self.run_job("--owner", "carol", "--", "exit 2")
         report = self.job("report", "--day", time.strftime("%Y-%m-%d", time.gmtime()), "--save")
-        row = next(line.split() for line in report.stdout.splitlines() if line.startswith("carol"))
+        row = next(line.split() for line in report.stdout.splitlines() if line.strip().startswith("carol"))
         self.assertEqual(row[1:4], ["2", "1", "1"], report.stdout)
         self.assertTrue((self.jobs / "reports").glob("*.txt"))
         self.assertIn("No run ended", self.job("report", "--day", "2001-01-01").stdout)
@@ -1106,6 +1106,22 @@ class Client(unittest.TestCase):
                 self.client.with_profiles(["--profile", "bad"])
         finally:
             os.chdir(before)
+
+    def test_fetch_copies_nothing_but_a_runs_folder(self):
+        with mock.patch.object(self.client, "ssh") as ssh, mock.patch.object(self.client.subprocess, "run") as copied:
+            for word in ("--help", "-h"):
+                self.assertRaises(SystemExit, self.client.fetch, [word])
+            ssh.assert_not_called()
+            for answer in ("usage: job\n\noptions:\n", "\n", "/home/me/\tx/\n", "/home/me/jobs/runs/../../\tx/\n", "/home/me/jobs/runs/a/\t../x/\n", "/home/me/jobs/runs/a/\t\n"):
+                ssh.return_value = mock.Mock(stdout=answer, stderr="", returncode=0)
+                self.assertRaises(SystemExit, self.client.fetch, ["20260101-000000-a", "/nonexistent/x"])
+            copied.assert_not_called()
+
+    def test_a_private_file_does_not_travel_unasked(self):
+        for name in (".env", "a/.bash_history", "job-results/.claude.json", ".claude/x", "id_ed25519", "k.pem", "x/.config/gh/hosts.yml"):
+            self.assertTrue(self.client.PRIVATE.search(name), name)
+        for name in ("environment.py", "history.csv", "src/profile.py", "credentials_test.py", ".job-profiles", "pem.txt", ".github/workflows/ci.yml"):
+            self.assertFalse(self.client.PRIVATE.search(name), name)
 
     def test_a_job_says_whom_to_tell(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "S1", "CLAUDE_PID": "1", "CLAUDE_CODE_MESSAGING_TOKEN": "secret"}):
