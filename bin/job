@@ -199,9 +199,10 @@ A job also keeps whom to tell about it: the Claude Code session that submitted i
 Every five minutes the node looks for trouble (`job health`, modules/job.sh) and
 tells them once when one begins, and when a job failed that nobody waits for with
 `job wait`: a person gets a mail; an agent whose session runs on this machine gets
-it in the session's inbox, which wakes it. A session on another machine is not
-reached from here: its notices stay in ~/jobs/notices for a day, and one of a
-stuck job is mailed to REPORT_TO after half an hour. Nothing is cancelled.
+it in the session's inbox, which wakes it, and one on another machine through its
+Remote Control connection (this node must be logged in to Claude Code). A notice
+that reaches no agent is tried again for a day, and one of a stuck job is mailed
+to REPORT_TO after half an hour. Nothing is cancelled.
 
 `job report --save --mail` is what the node's daily timer runs (modules/job.sh):
 it keeps the report in ~/jobs/reports/ and mails it if
@@ -1474,9 +1475,12 @@ def contact_here() -> dict:
         return contact | {"kind": "user", "name": os.environ.get("USER")} | ({"mail": os.environ["JOB_MAIL"]} if os.environ.get("JOB_MAIL") else {})
     contact.update(kind="agent", session=os.environ["CLAUDE_CODE_SESSION_ID"])
     try:
-        contact["name"] = json.loads((Path.home() / ".claude" / "sessions" / f"{int(os.environ['CLAUDE_PID'])}.json").read_text())["name"]
+        session = json.loads((Path.home() / ".claude" / "sessions" / f"{int(os.environ['CLAUDE_PID'])}.json").read_text())
     except (OSError, ValueError, KeyError):
-        pass
+        session = {}
+    # Its Remote Control ID, if that is on: by it the session is reached from any machine.
+    remote = session.get("bridgeSessionId") or os.environ.get("CLAUDE_CODE_BRIDGE_SESSION_ID")
+    contact.update({key: value for key, value in (("name", session.get("name")), ("remote", remote)) if value})
     return contact
 
 
@@ -2668,6 +2672,8 @@ def system_troubles() -> list[tuple[str, str]]:
     disk = shutil.disk_usage(JOBS)
     if disk.used / disk.total > DISK_FULL:
         found.append(("disk", f"the node's disk is {disk.used / disk.total:.0%} full ({disk.free >> 30} GB left); ~/jobs/runs holds the results of old runs"))
+    if login := claude_login():
+        found.append(("claude-login", login))
     looked = JOBS / "dispatch.lock"
     if looked.exists() and time.time() - looked.stat().st_mtime > 900:
         found.append(("dispatch", "nobody has looked at the line for Compute Engine for 15 minutes: is job-dispatch.timer running?"))
@@ -2729,9 +2735,40 @@ def health(options) -> None:
     sys.exit(1 if found else 0)
 
 
+def push(session: str, text: str) -> bool:
+    """Send a message to a Claude Code session on another machine, through Anthropic's servers: it needs Remote Control on
+    there and a login here. The session takes it as another session's message, not as its user's. What went wrong last is
+    kept for `job health`."""
+    try:
+        done = subprocess.run(["claude", "-p", text, "--cloud", session, "--output-format", "json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, cwd=JOBS)
+        answer = next((json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")), {})
+        error = None if answer.get("ok") else str(answer.get("error") or done.stderr.strip() or f"exit {done.returncode}")[:300]
+    except (OSError, ValueError, subprocess.TimeoutExpired) as failure:
+        error = type(failure).__name__
+    (JOBS / "push.json").write_text(json.dumps({"time": time.time(), "session": session, "error": error}) + "\n")
+    return error is None
+
+
+def claude_login() -> str | None:
+    """What is wrong with this node's Claude login, which push needs. Reads no more than dates and the last error."""
+    try:
+        error = json.loads((JOBS / "push.json").read_text())["error"] or ""
+        if re.search(r"\b401\b|OAuth|log ?in", error):
+            return f"agents cannot be notified, this node's Claude login fails ({error}): run `claude` on the node once, or `claude auth login`"
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        ends = json.loads((Path.home() / ".claude" / ".credentials.json").read_text())["claudeAiOauth"]["refreshTokenExpiresAt"] / 1000
+        if ends - time.time() < 3 * 86400:
+            return f"this node's Claude login ends on {time.strftime('%Y-%m-%d', time.gmtime(ends))}, and then agents cannot be notified: run `claude auth login` on the node"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def tell(notice: dict) -> bool:
-    """Push a notice to whom it is for. An agent whose session is on this machine is written to in its inbox, which wakes it.
-    A person gets a mail. False if that did not work: the notice then stays in the outbox, for another call or a relay."""
+    """Push a notice to whom it is for. An agent whose session is on this machine is written to in its inbox, which wakes it;
+    one on another machine through its Remote Control connection. A person gets a mail. False if that did not work: the notice then stays in the outbox, for another call or a relay."""
     contact = notice.get("contact") or {}
     if contact.get("kind") == "agent":
         for file in (Path.home() / ".claude" / "sessions").glob("*.json"):
@@ -2746,6 +2783,8 @@ def tell(notice: dict) -> bool:
                 return True
             except (OSError, ValueError, KeyError):
                 continue
+        if contact.get("remote") and push(contact["remote"], notice["text"]):
+            return True
         if not notice["stuck"] or time.time() - notice["made"] < NOTICE_PATIENCE:
             return False
     elif not contact and not notice["stuck"]:
@@ -2803,6 +2842,7 @@ def check(options) -> None:
                 lines_new = stream.read()
             lines_new = lines_new[:lines_new.rfind(b"\n") + 1]
             read = (read if read <= EVENTS.stat().st_size else 0) + len(lines_new)
+            ended_badly: dict[str, list[tuple]] = {}
             for line in lines_new.splitlines():
                 try:
                     event = json.loads(line)
@@ -2817,7 +2857,11 @@ def check(options) -> None:
                     continue
                 said = (f"{len(event['failed'])} of its {event['tasks']} tasks failed" if event.get("array") else
                         f"exit {event.get('exit_code')}" + (f" in {event['failed_stage']}" if event.get("failed_stage") else "") + (f"; {event['note']}" if event.get("note") else ""))
-                post(f"{event['id']} failed", f"Your job {event['id']} failed: {said}. See `job status {event['id']} --tasks` and `job log`.", False, spec.get("owner"), spec.get("contact"))
+                ended_badly.setdefault(json.dumps([spec.get("owner"), spec.get("contact")]), []).append((event["id"], said, spec))
+            for jobs in ended_badly.values():
+                name, _, spec = jobs[0]
+                post(name + (f" and {len(jobs) - 1} more" if len(jobs) > 1 else "") + " failed", "Jobs of yours failed.\n" + "\n".join(f"- {each}: {said}" for each, said, _ in jobs)
+                     + "\nSee `job status ID --tasks` and `job log ID`.", False, spec.get("owner"), spec.get("contact"))
         kept.write_text(json.dumps({"known": told, "read": read}) + "\n")
         for file in sorted(outbox.glob("*.json")):
             notice = json.loads(file.read_text())

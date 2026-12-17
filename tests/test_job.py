@@ -1010,6 +1010,25 @@ class Health(unittest.TestCase):
             self.assertIn("lost", mails[0])
         self.assertEqual(list((self.root / "notices").glob("*.json")), [])
 
+    def test_an_agent_elsewhere_is_reached_through_remote_control(self):
+        agent = {"kind": "agent", "session": "gone", "remote": "session_X", "name": "Ann", "host": "h"}
+        notice = {"made": time.time(), "subject": "s", "stuck": True, "owner": "me", "contact": agent, "text": "[automatic] it sleeps"}
+        sent = []
+
+        def claude(answer: str):
+            return lambda command, **_: sent.append(command) or subprocess.CompletedProcess(command, 0, answer, "")
+        with mock.patch.object(Path, "home", lambda: self.root / "home"):
+            with mock.patch.object(self.job.subprocess, "run", claude('{"ok":true}\n')):
+                self.assertTrue(self.job.tell(notice))
+            self.assertEqual(sent[0][:5], ["claude", "-p", "[automatic] it sleeps", "--cloud", "session_X"])
+            self.assertIsNone(self.job.claude_login())
+            with mock.patch.object(self.job.subprocess, "run", claude('{"ok":false,"error":"OAuth access token has been revoked. (HTTP 401)"}\n')):
+                self.assertFalse(self.job.tell(notice))
+            self.assertIn("login fails", self.job.claude_login())
+            (self.root / "push.json").unlink()
+            (self.root / "home/.claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": (time.time() + 86400) * 1000}}))
+            self.assertIn("login ends", self.job.claude_login())
+
     def test_a_report_has_one_set_of_figures_for_text_and_mail(self):
         blocks = [("title", "Day"), ("table", ("run", "cost"), [("2026-a", "$1.50"), ("b<c", "$10.00")], ("all", "$11.50"))]
         self.assertIn("  2026-a   $1.50\n  b<c     $10.00\n  all     $11.50", self.job.as_text(blocks))

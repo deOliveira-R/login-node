@@ -72,8 +72,9 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     a person. `job health` says what looks wrong (a machine that does nothing,
     one not heard of, a long wait, a leftover machine, the queue itself) and how
     many CPUs each job uses. Every five minutes the node looks, and tells them
-    once: a person by mail, an agent in its session's inbox if the session runs
-    on the node (one elsewhere is not reached yet: a stuck job is then mailed).
+    once: a person by mail, an agent in its Claude Code session, which wakes it
+    (on another machine it needs Remote Control on; the node needs a login to
+    Claude Code). An agent not reached within half an hour: a mail to the user.
   - `job status ID --tasks` is a line per task, `job status ID --field NAME` one
     fact; `job fetch ID-tN` brings one task while the rest still run.
   - A run has an owner (`--owner`, or `$JOB_OWNER`); `job ls --mine` lists

@@ -77,9 +77,12 @@ def asking() -> str:
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         contact.update(kind="agent", session=os.environ["CLAUDE_CODE_SESSION_ID"])
         try:
-            contact["name"] = json.loads((Path.home() / ".claude" / "sessions" / f"{int(os.environ['CLAUDE_PID'])}.json").read_text())["name"]
+            session = json.loads((Path.home() / ".claude" / "sessions" / f"{int(os.environ['CLAUDE_PID'])}.json").read_text())
         except (OSError, ValueError, KeyError):
-            pass
+            session = {}
+        # Its Remote Control ID, if that is on: by it the session is reached from any machine.
+        remote = session.get("bridgeSessionId") or os.environ.get("CLAUDE_CODE_BRIDGE_SESSION_ID")
+        contact.update({key: value for key, value in (("name", session.get("name")), ("remote", remote)) if value})
     else:
         contact.update(kind="user", name=getpass.getuser(), **({"mail": os.environ["JOB_MAIL"]} if os.environ.get("JOB_MAIL") else {}))
     said = {"JOB_CONTACT": os.environ.get("JOB_CONTACT") or json.dumps(contact), **({"JOB_OWNER": os.environ["JOB_OWNER"]} if os.environ.get("JOB_OWNER") else {})}
