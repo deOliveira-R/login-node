@@ -198,9 +198,10 @@ A job also keeps whom to tell about it: the Claude Code session that submitted i
 (id, name, folder, machine), or a person ($JOB_MAIL). `job where` shows them.
 Every five minutes the node looks for trouble (`job health`, modules/job.sh) and
 tells them once when one begins, and when a job failed that nobody waits for with
-`job wait`: an agent on this machine gets it in its session's inbox, which wakes
-it; a person gets a mail. A notice that reaches no agent stays in ~/jobs/notices,
-and one of a stuck job goes to REPORT_TO after half an hour. Nothing is cancelled.
+`job wait`: a person gets a mail; an agent whose session runs on this machine gets
+it in the session's inbox, which wakes it. A session on another machine is not
+reached from here: its notices stay in ~/jobs/notices for a day, and one of a
+stuck job is mailed to REPORT_TO after half an hour. Nothing is cancelled.
 
 `job report --save --mail` is what the node's daily timer runs (modules/job.sh):
 it keeps the report in ~/jobs/reports/ and mails it if
@@ -276,7 +277,7 @@ TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
 GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
 BALANCE_WARNING = float(os.environ.get("JOB_BALANCE_WARNING", 100))      # compute units; below it, say so
 TERMINAL = ("finished", "failed", "cancelled")
-IDLE_SHARE = 0.05                            # of a machine's CPUs: one that uses less is doing nothing
+IDLE_CPUS = 0.3                              # a machine that keeps fewer busy does nothing for its job: one busy process is 1
 IDLE_PULSES, IDLE_PULSES_TALKING = 3, 6     # so many of the runner's reports in a row (one every 5 minutes): silent, or still writing
 SILENT_MINUTES = 20                         # without any report from a runner: it, its machine or the connection is gone
 NO_MACHINE_MINUTES, LONG_WAIT_HOURS = 60, 8 # for a run whose turn has come, and for one in line
@@ -581,6 +582,7 @@ class Colab:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 created = self.colab("new", "--session", self.session, *(colab_flags(self.machine) or []), timeout=900) == 0
             if created:
+                (self.path.parent / "session").touch()          # from now on the run has a machine
                 try:
                     self.measure()
                 except Exception:
@@ -2131,10 +2133,10 @@ def where(options) -> None:
         if not meta:
             return run_id
         # The time cap counts from when there is a machine, not from when the run began to wait for one.
-        machine = RUNS / run_id / ("instance" if meta["backend"] == "gce" else "pid")
-        if not machine.exists():
+        got = machine_since(run_id, meta)
+        if got is None:
             return f"{run_id} ({who(meta)}; {machine_of(meta)}, no machine yet)"
-        since = f", {(time.time() - machine.stat().st_mtime) / 60:.0f} min"
+        since = f", {(time.time() - got) / 60:.0f} min"
         cap = f" of at most {meta['time_cap_minutes']:g}" if meta.get("time_cap_minutes") else ", no cap"
         beats = pulses(run_id)
         use = f", uses {beats[-1]['busy']:g} of {beats[-1]['cpus']} CPUs" if beats and beats[-1].get("busy") is not None else ""
@@ -2315,13 +2317,13 @@ def ls(options) -> None:
         print(f"{run_id:44} {event['backend']:6} {event['state']:10} {detail:22} {event.get('owner') or ''}".rstrip())
 
 
-def log_lines(run_id: str) -> list[str]:
+def log_lines(run_id: str, most: int = 8 << 20) -> list[str]:
     """The log's lines, or those of its last 8 MB."""
     path = RUNS / run_id / "log"
     if not path.exists():
         return []
     with open(path, "rb") as stream:
-        stream.seek(max(path.stat().st_size - (8 << 20), 0))
+        stream.seek(max(path.stat().st_size - most, 0))
         return stream.read().decode(errors="replace").splitlines()
 
 
@@ -2593,10 +2595,19 @@ def send_mail(subject: str, text: str, to: str | None = None, page: str | None =
         server.send_message(message)
 
 
+def machine_since(run_id: str, meta: dict) -> float | None:
+    """When a run got its machine; None while it waits for one. A Colab run from before that was noted: when it began."""
+    run = RUNS / run_id
+    stamp = run / {"gce": "instance", "colab": "session"}.get(meta["backend"], "pid")
+    if meta["backend"] == "colab" and not stamp.exists() and not meta.get("contact"):
+        stamp = run / "pid"
+    return stamp.stat().st_mtime if stamp.exists() else None
+
+
 def pulses(run_id: str) -> list[dict]:
     """What the runner last said of its machine's use, oldest first (see Pulse in lib/job_runner.py)."""
     found = []
-    for line in log_lines(run_id):
+    for line in log_lines(run_id, 1 << 20):
         if line.startswith("[job] pulse "):
             try:
                 found.append(json.loads(line[len("[job] pulse "):]))
@@ -2614,20 +2625,21 @@ def trouble_of(run_id: str, meta: dict, waiting: bool) -> tuple[str, str] | None
     if waiting:
         since = minutes("meta.json") or 0
         return ("waits", f"it has been in line for {since / 60:.0f} hours") if since > LONG_WAIT_HOURS * 60 else None
-    machine, up = machine_of(meta), minutes("instance" if meta["backend"] == "gce" else "pid")
+    machine, got = machine_of(meta), machine_since(run_id, meta)
+    up = (now - got) / 60 if got else None
     if up is None:
         since = minutes("pid") or 0
-        return ("no-machine", f"its turn came {since:.0f} minutes ago and Google has given it no {machine} yet") if since > NO_MACHINE_MINUTES else None
+        return ("no-machine", f"it began {since:.0f} minutes ago and Google has given it no {machine} yet") if since > (NO_MACHINE_MINUTES if meta["backend"] == "gce" else LONG_WAIT_HOURS * 60) else None      # on Colab the fourth run always waits
     beats, cap = pulses(run_id), meta.get("time_cap_minutes")
     if beats:
         age = (now - beats[-1]["time"]) / 60
-        if age > SILENT_MINUTES:
+        if age > SILENT_MINUTES and meta["backend"] == "gce":       # a Colab run whose connection was lost goes on unheard: see Colab.follow
             return "silent", f"nothing was heard of its {machine} for {age:.0f} minutes; the machine or the connection to it may be lost"
 
         def idle(beat: dict) -> bool:
-            return beat.get("busy") is not None and beat["busy"] < IDLE_SHARE * beat["cpus"] and (beat.get("gpu_percent") or 0) < 5
+            return beat.get("busy") is not None and beat["busy"] < IDLE_CPUS and (beat.get("gpu_percent") or 0) < 5
         row = 0
-        for beat in reversed(beats):
+        for beat in reversed(beats if age <= SILENT_MINUTES else []):
             if not idle(beat):
                 break
             row += 1
@@ -2635,7 +2647,7 @@ def trouble_of(run_id: str, meta: dict, waiting: bool) -> tuple[str, str] | None
         if row >= IDLE_PULSES_TALKING or (row >= IDLE_PULSES and quiet >= 5 * (IDLE_PULSES - 1)):
             return "idle", (f"its {machine} has been up for {up:.0f} minutes and used {beats[-1]['busy']:g} of {beats[-1]['cpus']} CPUs in the last {row * 5}; "
                             + (f"it has written nothing for {quiet:.0f} minutes" if quiet >= 10 else "it still writes output"))
-    elif up > SILENT_MINUTES + 10 and meta.get("contact") and (minutes("log") or 0) > SILENT_MINUTES:      # a run of before there was a pulse says none
+    elif up > SILENT_MINUTES + 10 and meta["backend"] == "gce" and meta.get("contact") and (minutes("log") or 0) > SILENT_MINUTES:      # a run of before there was a pulse says none
         return "silent", f"its {machine} has been up for {up:.0f} minutes and its job has reported nothing"
     if cap and up > cap + 25:
         return "over-cap", f"it has run for {up:.0f} minutes and its cap is {cap:g}"
@@ -2754,7 +2766,7 @@ def check(options) -> None:
             before = json.loads(kept.read_text())
         except (OSError, ValueError):
             before = {"known": {}, "read": EVENTS.stat().st_size if EVENTS.exists() else 0}
-        now, known, number = time.time(), {}, 0
+        now, number = time.time(), 0
 
         def post(subject: str, text: str, stuck: bool, owner=None, contact=None) -> None:
             nonlocal number
@@ -2762,24 +2774,34 @@ def check(options) -> None:
             notice = {"made": now, "subject": subject, "stuck": stuck, "owner": owner, "contact": contact,
                       "text": f"[automatic notice of the login node, {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))}] {text}"}
             (outbox / f"{now:.0f}-{number}.json").write_text(json.dumps(notice, indent=1) + "\n")
+        told = {key: seen for key, seen in before["known"].items()
+                if (now - seen < 6 * 3600 if key.startswith("None ") else state_of(key.split(" ")[0]).get("state") not in TERMINAL)}
+        fresh: dict[str, list[dict]] = {}
         for item in troubles():
             key = f"{item['id']} {item['what']}"
-            known[key] = before["known"].get(key, now)
-            if key in before["known"]:
+            if key not in told:
+                fresh.setdefault(json.dumps([item.get("owner"), item.get("contact")]) if item["id"] else "", []).append(item)
+            told[key] = now
+        for items in fresh.values():
+            if not items[0]["id"]:
+                post(", ".join(item["what"] for item in items), "\n".join(item["why"] + "." for item in items) + " See `job health`.", True)
                 continue
-            if item["id"]:
-                post(f"{item['id']} looks stuck ({item['what']})", f"Your job {item['id']} may need a look: {item['why']}. See `job log {item['id']}` and `job peek {item['id']}`; "
-                     f"`job cancel {item['id']}` ends it. Nothing was cancelled.", True, item.get("owner"), item.get("contact"))
-            else:
-                post(item["what"], item["why"] + ". See `job health`.", True)
+            kinds: dict[str, list[dict]] = {}           # the runs of one array with one trouble are one line
+            for item in items:
+                kinds.setdefault(((spec_of(item["id"]).get("array") or {}).get("id") or item["id"]) + " " + item["what"], []).append(item)
+            lines = [f"- {alike[0]['id']}" + (f" and {len(alike) - 1} more of its array" if len(alike) > 1 else "") + f": {alike[0]['why']}" for alike in kinds.values()]
+            first = items[0]
+            post(f"{first['id']}" + (f" and {len(items) - 1} more" if len(items) > 1 else "") + f" may need a look ({first['what']})",
+                 "Jobs of yours may need a look; nothing was cancelled.\n" + "\n".join(lines) + "\n`job log ID` and `job peek ID` show what one does, `job cancel ID` ends it.",
+                 True, first.get("owner"), first.get("contact"))
         read = before["read"]
         if EVENTS.exists():
             with open(EVENTS, "rb") as stream:
                 stream.seek(read if read <= EVENTS.stat().st_size else 0)
-                fresh = stream.read()
-            fresh = fresh[:fresh.rfind(b"\n") + 1]
-            read = (read if read <= EVENTS.stat().st_size else 0) + len(fresh)
-            for line in fresh.splitlines():
+                lines_new = stream.read()
+            lines_new = lines_new[:lines_new.rfind(b"\n") + 1]
+            read = (read if read <= EVENTS.stat().st_size else 0) + len(lines_new)
+            for line in lines_new.splitlines():
                 try:
                     event = json.loads(line)
                     spec = spec_of(event["id"])
@@ -2794,7 +2816,7 @@ def check(options) -> None:
                 said = (f"{len(event['failed'])} of its {event['tasks']} tasks failed" if event.get("array") else
                         f"exit {event.get('exit_code')}" + (f" in {event['failed_stage']}" if event.get("failed_stage") else "") + (f"; {event['note']}" if event.get("note") else ""))
                 post(f"{event['id']} failed", f"Your job {event['id']} failed: {said}. See `job status {event['id']} --tasks` and `job log`.", False, spec.get("owner"), spec.get("contact"))
-        kept.write_text(json.dumps({"known": known, "read": read}) + "\n")
+        kept.write_text(json.dumps({"known": told, "read": read}) + "\n")
         for file in sorted(outbox.glob("*.json")):
             notice = json.loads(file.read_text())
             if tell(notice) or now - notice["made"] > 86400:

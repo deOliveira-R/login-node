@@ -945,7 +945,11 @@ class Health(unittest.TestCase):
         self.assertIsNone(self.verdict("e", [{"busy": 0.02, "quiet": 5}] * 4))              # it still writes
         self.assertEqual(self.verdict("f", [{"busy": 0.02, "quiet": 5}] * 6), "idle")       # but not for ever
         self.assertIsNone(self.verdict("g", [idle | {"gpu_percent": 90}] * 6))
+        self.assertIsNone(self.verdict("k", [{"busy": 1.0, "cpus": 22, "quiet": 5000}] * 8))        # one process on a large machine
         self.assertEqual(self.verdict("h", [works], heard=40), "silent")
+        self.assertIsNone(self.verdict("l", [idle] * 8, heard=40, backend="colab"))         # a lost connection is not a lost job
+        self.assertIsNone(self.verdict("n", [], up=300, backend="colab", contact={"kind": "user"}))
+        self.assertEqual(self.verdict("m", [works], up=500, time_cap_minutes=240, backend="colab", contact={"kind": "user"}), "no-machine")
         self.assertEqual(self.verdict("i", [works], up=200, time_cap_minutes=120), "over-cap")
         self.assertIsNone(self.verdict("j", [], up=200))                                    # of before runs said whom to tell: no report is no sign
 
@@ -978,8 +982,14 @@ class Health(unittest.TestCase):
         for name, contact in (("bad", agent), ("lost", gone), ("seen", agent), ("again", agent)):
             self.run_of(name, [], contact=contact)
         stuck = [{"id": "bad", "what": "idle", "why": "it sleeps", "owner": "me", "contact": agent}, {"id": "lost", "what": "idle", "why": "it sleeps", "owner": "me", "contact": gone}]
-        with mock.patch.multiple(self.job, troubles=lambda: stuck, send_mail=lambda subject, *rest: mails.append(subject)), mock.patch.object(Path, "home", lambda: self.root / "home"):
+        for number in (1, 2):       # an array's runs, for the same agent, go in the same message
+            self.run_of(f"many-p{number}", [], contact=agent, array={"id": "many"})
+            stuck.append({"id": f"many-p{number}", "what": "waits", "why": "it waits", "owner": "me", "contact": agent})
+        with mock.patch.multiple(self.job, troubles=lambda: list(stuck), send_mail=lambda subject, *rest: mails.append(subject)), mock.patch.object(Path, "home", lambda: self.root / "home"):
             self.job.check(None)
+            back, stuck[:] = stuck[:], []
+            self.job.check(None)                                                            # it works again, then sleeps again: told already
+            stuck[:] = back
             stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             (self.root / "runs" / "seen" / "waited").touch()
             (self.root / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in (
@@ -991,6 +1001,7 @@ class Health(unittest.TestCase):
             said = [message["message"]["content"] for message in heard]
             self.assertEqual(len(said), 2, said)
             self.assertIn("it sleeps", said[0])
+            self.assertIn("many-p1 and 1 more of its array", said[0])
             self.assertIn("exit 3", said[1])
             self.assertEqual(mails, [])                                                     # Bob's agent may still come back
             with mock.patch.object(self.job, "NOTICE_PATIENCE", 0):

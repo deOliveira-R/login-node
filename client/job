@@ -290,7 +290,7 @@ def fetch(arguments: list[str]) -> int:
         target = destination / place
         target.mkdir(parents=True, exist_ok=True)
         code |= subprocess.run(["rsync", "-a", *(word for name in ("/upload.*", "/patch", "/meta.json", "/pueue-task", "/pid", "/token", "/instance", "/live",
-                                                                  "/peek", "/dispatched", "/passed", "/pool.part", "/root", "/root.*") if "/out/" not in "/" + place for word in ("--exclude", name)),
+                                                                  "/peek", "/dispatched", "/passed", "/waited", "/session", "/pool.part", "/root", "/root.*") if "/out/" not in "/" + place for word in ("--exclude", name)),
                                 f"{node()}:{source}", str(target) + "/"], stdin=subprocess.DEVNULL).returncode
         folders.append(destination / place.rstrip("/"))
     for folder in folders:
