@@ -1920,12 +1920,14 @@ def cancel_run(run_id: str) -> None:
 
 
 def owned(options, verb: str) -> dict | None:
-    """The array of that ID, None for a run; ends here if there is neither or it is another project's."""
+    """The array of that ID, None for a run; ends here if there is neither, or if it is another project's and not
+    submitted by the session that asks (which may have named the project in the submission alone)."""
     array = array_of(options.id)
     if not array and not (RUNS / options.id).is_dir():
         sys.exit(f"job {verb}: no run or array {options.id}")
-    owner = (array or json.loads((RUNS / options.id / "meta.json").read_text())).get("owner")
-    if owner and owner != OWNER and not options.force:
+    spec = spec_of(options.id)
+    owner, session = spec.get("owner"), (spec.get("contact") or {}).get("session")
+    if owner and owner != OWNER and not options.force and not (session and session == contact_here().get("session")):
         sys.exit(f"job {verb}: {options.id} belongs to {owner}" + (f", and you are {OWNER}" if OWNER else " (JOB_PROJECT is not set here)")
                  + f"; --force {verb}s it all the same")
     return array

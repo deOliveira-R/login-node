@@ -83,7 +83,8 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     job must have a cap.
   - A run belongs to a project (`--project NAME`, or `$JOB_PROJECT`; from a
     workstation `--project auto-git` takes the repository's name); `job ls --mine` lists
-    one's own and `job cancel` refuses another's without `--force`.
+    one's own, and `job cancel` and `job extend` refuse another's without `--force`,
+    unless the session that asks is the one that submitted it.
 
   Every state change is one JSON line in `~/jobs/events.jsonl`, the single
   place a person or an agent watches. `job --help` has the details;

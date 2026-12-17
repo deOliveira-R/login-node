@@ -263,6 +263,23 @@ class Basics(JobCase):
             del self.env["JOB_OWNER"]
         self.assertEqual(self.wait(run_id)["state"], "cancelled")
 
+    def test_the_session_that_submitted_a_run_needs_no_project_to_change_it(self):
+        plain = self.env
+        def session(name):
+            return {key: value for key, value in plain.items() if key not in ("JOB_PROJECT", "JOB_OWNER")} | {"JOB_CONTACT": json.dumps({"kind": "agent", "session": name})}
+        try:
+            self.env = session("S")
+            run_id = self.submit("--project", "alice", "--time-cap", "10", "--", "sleep 300")
+            self.env = session("T")
+            for verb in (["extend", run_id, "5"], ["cancel", run_id]):
+                self.assertIn("belongs to alice", self.job(*verb).stderr)
+            self.env = session("S")
+            self.assertEqual(self.job("extend", run_id, "5").returncode, 0)
+            self.assertEqual(self.job("cancel", run_id).returncode, 0)
+        finally:
+            self.env = plain
+        self.assertEqual(self.wait(run_id)["state"], "cancelled")
+
     def test_the_end_of_a_failed_run_is_shown_to_whoever_waits(self):
         run_id = self.submit("--", "echo the-reason; exit 3")
         waited = self.job("wait", run_id)
