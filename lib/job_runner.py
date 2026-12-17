@@ -37,6 +37,7 @@ from pathlib import Path
 CHUNK = 64 << 20         # a cache kept on the node travels in pieces: one large transfer to or from a runtime times out
 TIMED_OUT = 124          # the exit code `timeout` uses, for a job stopped by its time cap
 WRONG_MACHINE = 75       # EX_TEMPFAIL: the machine is not the kind the job required
+CAP_LOOK = float(os.environ.get("JOB_CAP_LOOK", 10))          # seconds between looks for a raised time cap
 PULSE_MINUTES = float(os.environ.get("JOB_PULSE_MINUTES", 5))
 POOL_LOOK = float(os.environ.get("JOB_POOL_LOOK", 60))         # seconds between two looks for tasks of a shared queue, when there was none
 POOL_SILENT = float(os.environ.get("JOB_POOL_SILENT", 900))    # a bucket that says nothing for so long ends a runtime that has nothing to do
@@ -104,11 +105,51 @@ class Sampler(threading.Thread):
             self.highest_load = max(self.highest_load, os.getloadavg()[0])
 
 
+class Cap(threading.Thread):
+    """The job's time cap, which its owner may raise while it runs: the node then writes the new cap, in minutes, to
+    ROOT.cap (`job extend`). At the cap itself nothing is stopped, the node tells the owner; what still runs when
+    `cap_grace_minutes` more have passed is. In a shared queue the cap is a task's, and the runtime lives longer by as
+    much as the cap was raised."""
+
+    def __init__(self, root: Path, spec: dict, began: float):
+        super().__init__(daemon=True)
+        self.file, self.began, self.life, self.grace = Path(f"{root}.cap"), began, spec.get("time_cap_minutes"), spec.get("cap_grace_minutes") or 0
+        self.pool = bool(spec.get("pool"))
+        self.first = self.minutes = spec["pool"].get("task_cap_minutes") if self.pool else self.life
+        self.told = None
+        self.look()
+
+    def look(self) -> None:
+        try:
+            minutes = float(self.file.read_text())
+        except (OSError, ValueError):
+            return
+        if self.first and minutes != self.minutes:
+            self.minutes = minutes
+            show(f"[job] the time cap is now {minutes:g} minutes\n")
+
+    def end(self) -> float | None:
+        """When this run is stopped, on the monotonic clock."""
+        return self.began + (self.life + (self.minutes - self.first if self.first else 0) + self.grace) * 60 if self.life else None
+
+    def task_end(self, started: float) -> float:
+        return min(self.end(), started + (self.minutes + self.grace) * 60) if self.minutes else self.end()
+
+    def run(self) -> None:
+        while True:
+            time.sleep(CAP_LOOK)
+            self.look()
+            if self.grace and not self.pool and self.life and self.told != self.minutes and time.monotonic() > self.began + self.minutes * 60:
+                self.told = self.minutes
+                show(f"[job] the time cap of {self.minutes:g} minutes is reached: the job is stopped in {self.grace:g} minutes, unless `job extend` raises the cap\n")
+
+
 class Pulse(threading.Thread):
     """Says in the log, every PULSE_MINUTES, what the machine is doing: the node sees the log of a job wherever it runs, so
     `job health` can tell one that works in silence from one that does nothing. `quiet` is for how long the job has
     neither written a line nor touched a file of its output."""
     spoke = time.time()
+    over = staticmethod(lambda: {})         # a shared queue's tasks past their cap, and for how many minutes each has run
 
     def __init__(self, out: Path):
         super().__init__(daemon=True)
@@ -132,6 +173,8 @@ class Pulse(threading.Thread):
                 pass
         said = {"time": round(time.time()), "busy": round(busy / whole * (os.cpu_count() or 1), 2) if whole else None, "cpus": os.cpu_count(),
                 "memory_free_mb": memory_available(), "quiet": max(0, round(time.time() - newest))}
+        if past := Pulse.over():
+            said["over_cap"] = past
         if self.gpu:
             listed = subprocess.run([self.gpu, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=60)
             said["gpu_percent"] = max((int(line) for line in listed.stdout.split() if line.isdigit()), default=None)
@@ -150,10 +193,11 @@ def show(line: str) -> None:
     print(line, end="", flush=True)
 
 
-def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: float | None, strict: bool = False, say=show, used: dict | None = None) -> tuple[int, bool]:
+def shell(command: list[str] | str, cwd: Path, environment: dict, deadline, strict: bool = False, say=show, used: dict | None = None) -> tuple[int, bool]:
     """Run a shell command (or a program with its arguments), passing its output on line by line.
     Returns its exit code and whether the time cap stopped it; `used` is told the CPU time of the command
-    and its children, and the memory of the largest one of those processes."""
+    and its children, and the memory of the largest one of those processes. `deadline` says when to stop it, on the
+    monotonic clock (None: never), and is asked again and again: it may move."""
     words = command if isinstance(command, list) else ["bash", *(["-e", "-o", "pipefail"] if strict else []), "-c", command]
     process = subprocess.Popen(words, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -171,11 +215,14 @@ def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: floa
                 return
             time.sleep(30)
 
-    timer = None
-    if deadline is not None:
-        timer = threading.Timer(max(deadline - time.monotonic(), 0), stop)
-        timer.daemon = True
-        timer.start()
+    ended = threading.Event()
+
+    def guard() -> None:
+        while not ended.wait(0.5):
+            end = deadline()
+            if end is not None and time.monotonic() > end:
+                return stop()
+    threading.Thread(target=guard, daemon=True).start()
     for line in process.stdout:
         say(line)
     _, status, usage = os.wait4(process.pid, 0)
@@ -183,12 +230,11 @@ def shell(command: list[str] | str, cwd: Path, environment: dict, deadline: floa
     if used is not None:
         used.pop("session")
         used.update(cpu_seconds=round(usage.ru_utime + usage.ru_stime, 1), peak_process_mb=usage.ru_maxrss // 1024)
-    if timer:
-        timer.cancel()
+    ended.set()
     return (TIMED_OUT if timed_out.is_set() else code), timed_out.is_set()
 
 
-def shell_pack(spec: dict, command: list[str] | str, cwd: Path, environment: dict, deadline: float | None, out: Path, result: dict) -> tuple[int, bool]:
+def shell_pack(spec: dict, command: list[str] | str, cwd: Path, environment: dict, deadline, out: Path, result: dict) -> tuple[int, bool]:
     """A packed array: run the command once for each task of this run, all at the same time on this one machine.
     Each task has its own $JOB_TASK, its own output folder ($JOB_OUT is out/tN) and its own log in it; its lines
     also go to the run's log with [tN] before them. Returns the first failing task's exit code, or 0."""
@@ -314,7 +360,7 @@ def memory_of(sessions: set[int]) -> dict[int, int]:
     return held
 
 
-def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, environment: dict, deadline: float, out: Path, result: dict) -> tuple[int, bool]:
+def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, environment: dict, time_cap: Cap, out: Path, result: dict) -> tuple[int, bool]:
     """A shared queue: run the command for one task of the array after another, `at_once` of them at a time, until no
     runtime of the array finds a task nobody has taken. Folders, logs and $JOB_TASK are as in a pack.
 
@@ -327,8 +373,10 @@ def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, envi
     when there is nothing else left to do here."""
     pool, lines = spec["pool"], queue.Queue()
     store = FolderStore(pool["folder"]) if pool.get("folder") else BucketStore(root, spec)
-    cap, need = pool.get("task_cap_minutes"), pool.get("task_memory_mb")
-    last_start = deadline - cap * 60 if cap else (time.monotonic() + deadline) / 2
+    need, half = pool.get("task_memory_mb"), (time.monotonic() + time_cap.end()) / 2
+
+    def last_start() -> float:
+        return time_cap.end() - (time_cap.minutes + time_cap.grace) * 60 if time_cap.minutes else half
     total = result["machine"].get("memory_mb")
     running: dict[int, dict] = {}       # task: its thread, its process's session, whether it had company
     ended: dict[int, dict] = {}
@@ -341,9 +389,8 @@ def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, envi
         folder = out / f"t{task}"
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir()
-        started, kills, ends = time.monotonic(), memory_kills(), deadline
-        if cap:
-            ends = min(deadline, started + cap * 60)
+        started, kills = time.monotonic(), memory_kills()
+        facts["started"] = started
         lines.put(f"[job] task {task}: began{' again, alone' if task in again else ''}\n")
         with open(folder / "log", "w") as log:
             def say(line: str) -> None:
@@ -352,7 +399,7 @@ def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, envi
                 lines.put(f"[t{task}] {line}")
             try:
                 code, timed_out = shell(program, cwd, dict(environment, JOB_TASK=str(task), JOB_TASKS=str(pool["of"]), JOB_ARRAY=pool["array"],
-                                                             JOB_OUT=str(folder)), ends, say=say, used=facts)
+                                                             JOB_OUT=str(folder)), lambda: time_cap.task_end(started), say=say, used=facts)
             except Exception as error:
                 code, timed_out = 1, False
                 say(f"[job] task {task} could not be run: {error}\n")
@@ -381,6 +428,11 @@ def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, envi
         tasks.write_text(json.dumps(dict(sorted(ended.copy().items())), indent=1) + "\n")
         tasks.replace(out / "tasks.json")
         lines.put(f"[job] task {task}: exit {code} after {seconds} s\n")
+
+    def over() -> dict[int, int]:
+        ages = {task: (time.monotonic() - facts["started"]) / 60 for task, facts in sorted(running.copy().items()) if "started" in facts}
+        return {task: round(age) for task, age in ages.items() if time_cap.minutes and age > time_cap.minutes}
+    Pulse.over = staticmethod(over)
 
     def begin(task: int) -> None:
         facts = running[task] = {"company": bool(running)}
@@ -430,7 +482,7 @@ def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, envi
         alone = any(task in again for task in running)
         now = time.monotonic()
         idle = not running      # nothing runs: what is found now decides whether this runtime ends
-        if now < last_start and not alone and len(running) < pool["at_once"] and (now >= look or idle and silent_since is None):
+        if now < last_start() and not alone and len(running) < pool["at_once"] and (now >= look or idle and silent_since is None):
             if not room():
                 if not told:
                     show(f"[job] {len(running)} tasks run and {memory_available()} MB of memory are free: the next one waits\n")
@@ -446,14 +498,14 @@ def shell_pool(root: Path, spec: dict, command: list[str] | str, cwd: Path, envi
         if running or not lines.empty():
             continue
         left = [task for task in again if task not in ended]
-        if silent_since and now < last_start and now - silent_since < POOL_SILENT:
+        if silent_since and now < last_start() and now - silent_since < POOL_SILENT:
             continue
         if not left:
             break
         begin(left[0])
     if silent_since:
         show("[job] the bucket no longer says which tasks are left: this runtime ends\n")
-    elif time.monotonic() >= last_start:
+    elif time.monotonic() >= last_start():
         show("[job] no task is begun so late in this runtime's time; another runtime goes on if any are left\n")
     show(f"[job] this runtime ran {len(ended)} of the {pool['of']} tasks\n")
     result["tasks"] = {str(task): ended[task] for task in sorted(ended)}
@@ -624,7 +676,8 @@ def main() -> None:
         shutil.move(f"{root}.upload.{name}", work / name)
 
     began = time.monotonic()
-    deadline = began + spec["time_cap_minutes"] * 60 if spec.get("time_cap_minutes") else None
+    time_cap = Cap(root, spec, began)
+    time_cap.start()
     inherited = {key: value for key, value in os.environ.items() if not KERNEL_VARIABLES.fullmatch(key)}
     environment = {**inherited, **spec.get("env", {}), "JOB_ID": spec["id"], "JOB_ROOT": str(root), "JOB_OUT": str(out)}
     if "task" in (spec.get("array") or {}):
@@ -641,7 +694,7 @@ def main() -> None:
                       seconds=round(time.monotonic() - began, 1), load_end=os.getloadavg())
         pack_output(root, out, "out.tar.gz")
         Path(f"{root}.result.json").write_text(json.dumps(result, indent=1) + "\n")
-        print(f"[job] exit {code}" + (f" (time cap of {spec['time_cap_minutes']} min reached)" if timed_out else "")
+        print(f"[job] exit {code}" + (f" (time cap of {time_cap.minutes or time_cap.life:g} min reached)" if timed_out else "")
               + (f" in stage {failed_stage}" if failed_stage else ""), flush=True)
 
     found = result["machine"]
@@ -707,11 +760,11 @@ def main() -> None:
         if callable(what):
             code = int(what())
         elif name == "command" and spec.get("pack"):
-            code, timed_out = shell_pack(spec, what, cwd, environment, deadline, out, result)
+            code, timed_out = shell_pack(spec, what, cwd, environment, time_cap.end, out, result)
         elif name == "command" and spec.get("pool"):
-            code, timed_out = shell_pool(root, spec, what, cwd, environment, deadline, out, result)
+            code, timed_out = shell_pool(root, spec, what, cwd, environment, time_cap, out, result)
         else:           # setup stops at its first failing command: a tool that silently did not install costs a wrong run later
-            code, timed_out = shell(what, cwd, environment, deadline, strict=name.startswith("setup"))
+            code, timed_out = shell(what, cwd, environment, time_cap.end, strict=name.startswith("setup"))
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         seconds = time.monotonic() - started
         cpu = (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)

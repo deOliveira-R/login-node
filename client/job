@@ -33,7 +33,8 @@ The node is named in ~/.config/login-node/client.env as JOB_NODE=user@host (or
 in $JOB_NODE). Install by linking this file into a directory on the PATH.
 
 Files named by --patch, --upload and --script are local: they are copied to
-the node first. $JOB_OWNER, when set here, says on the node who is asking. The
+the node first. Each job needs --project NAME, or $JOB_PROJECT ($JOB_OWNER is its
+old name); `auto-git` stands for the name of the repository you are in. The
 job also keeps whom to tell about it: the Claude Code session that sent it, or
 $JOB_MAIL for a person. --worktree DIR runs a working tree as it is now, committed or not:
 
@@ -70,6 +71,13 @@ def node() -> str:
         sys.exit(f"job: name the login node in {config} as JOB_NODE=user@host, or in $JOB_NODE")
 
 
+def project_here(folder: Path) -> str:
+    """What --project auto-git stands for: the name of the repository a folder is in, by its origin, in any worktree of it."""
+    origin = subprocess.run(["git", "-C", str(folder), "remote", "get-url", "origin"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+    name = re.sub(r"[^a-z0-9._-]+", "-", re.split(r"[/:]", origin.rstrip("/"))[-1].removesuffix(".git").lower()).strip("-.")
+    return name or sys.exit(f"job: --project auto-git: {folder} is in no git repository with an origin; give the project's name")
+
+
 def asking() -> str:
     """Who sends this, for the node to keep with a job: its owner, and whom to tell about it. For a Claude Code session
     that is the session (its id, its name, its folder); for a person, $JOB_MAIL if it is set."""
@@ -85,7 +93,8 @@ def asking() -> str:
         contact.update({key: value for key, value in (("name", session.get("name")), ("remote", remote)) if value})
     else:
         contact.update(kind="user", name=getpass.getuser(), **({"mail": os.environ["JOB_MAIL"]} if os.environ.get("JOB_MAIL") else {}))
-    said = {"JOB_CONTACT": os.environ.get("JOB_CONTACT") or json.dumps(contact), **({"JOB_OWNER": os.environ["JOB_OWNER"]} if os.environ.get("JOB_OWNER") else {})}
+    project = os.environ.get("JOB_PROJECT") or os.environ.get("JOB_OWNER")
+    said = {"JOB_CONTACT": os.environ.get("JOB_CONTACT") or json.dumps(contact), **({"JOB_OWNER": project_here(Path.cwd()) if project == "auto-git" else project} if project else {})}
     return "".join(f"export {key}={shlex.quote(value)}; " for key, value in said.items())
 
 
@@ -217,6 +226,11 @@ def submit(arguments: list[str]) -> int:
             return done.returncode
         return wait([done.stdout.split()[0], *bring]) if bring else ssh(COMMAND + " wait " + shlex.quote(done.stdout.split()[0])).returncode
 
+    for index, word in enumerate(options):
+        name, _, attached = word.partition("=")
+        if name in ("--project", "--owner") and (attached or "".join(options[index + 1:index + 2])) == "auto-git":
+            options[index:index + (1 if attached else 2)] = ["--project", project_here(Path.cwd())]
+            break
     values = {"--repo": None, "--rev": None, "--worktree": None}
     local: list[tuple[int, Path]] = []                  # option positions whose value is a file on this machine
     kept: list[str] = []
@@ -308,7 +322,7 @@ def fetch(arguments: list[str]) -> int:
         target = destination / place
         target.mkdir(parents=True, exist_ok=True)
         code |= subprocess.run(["rsync", "-a", *(word for name in ("/upload.*", "/patch", "/meta.json", "/pueue-task", "/pid", "/token", "/instance", "/live",
-                                                                  "/peek", "/dispatched", "/passed", "/waited", "/session", "/pool.part", "/root", "/root.*") if "/out/" not in "/" + place for word in ("--exclude", name)),
+                                                                  "/peek", "/dispatched", "/passed", "/waited", "/session", "/cap", "/pool.part", "/root", "/root.*") if "/out/" not in "/" + place for word in ("--exclude", name)),
                                 f"{node()}:{source}", str(target) + "/"], stdin=subprocess.DEVNULL).returncode
         folders.append(destination / place.rstrip("/"))
     for folder in folders:

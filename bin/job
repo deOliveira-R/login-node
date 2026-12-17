@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """job: run a command on a compute runtime from the login node and follow it.
 
-    job submit [--name N] [--owner WHO] [--repo URL [--rev REV]] [--patch FILE]
+    job submit --project NAME [--name N] [--repo URL [--rev REV]] [--patch FILE]
                [--setup CMD]... [--env K=V]... [--upload FILE]... [--record CMD]...
                [--cache KEY --cache-path PATH... [--cache-save]]...
                [--data NAME:PATH]... [--data-save NAME:PATH]...
@@ -10,7 +10,7 @@
                [--backend colab|gce|any|local] [--machine NAME] [--on-demand] [--disk GB]
                (-- COMMAND... | --script FILE [-- ARGUMENTS...])
                (as options of one job; a workstation's `job` also has --profile)
-    job ls [--mine | --owner WHO]
+    job ls [--mine | --project NAME]
                            the runs, oldest first, with their latest state
     job status ID          a run's spec, latest event and result, as JSON; for an
                            array, its members and their states
@@ -28,6 +28,9 @@
     job cancel [--force] ID
                            stop a queued or running run (or every member of an
                            array) and release its runtime
+    job extend [--force] ID MINUTES
+                           add minutes to the time cap of a run (or of an array's
+                           runs), also while it runs
     job wait ID [--timeout MINUTES] [-n LINES]
                            block until the run (or array) has ended; exit with
                            its exit code (1 for a failed or cancelled array).
@@ -204,6 +207,13 @@ Remote Control connection (this node must be logged in to Claude Code). A notice
 that reaches no agent is tried again for a day, and one of a stuck job is mailed
 to REPORT_TO after half an hour. Nothing is cancelled.
 
+--project (or $JOB_PROJECT; --owner and $JOB_OWNER are its old names) is required. An
+agent's job on Colab or Compute Engine also needs --time-cap, how long it should take
+at most. At the cap the job goes on and its contact is told at once (by mail if its
+session is not reached), with what the job is doing. It is stopped when as many
+minutes more have passed as the cap has, at least 15 and at most 60, unless
+`job extend ID MINUTES` raised the cap; then the next cap counts in the same way.
+
 `job report --save --mail` is what the node's daily timer runs (modules/job.sh):
 it keeps the report in ~/jobs/reports/ and mails it if
 ~/.config/login-node/report-mail.env names where to and through which account
@@ -275,16 +285,19 @@ FOLLOW_POLL = float(os.environ.get("JOB_FOLLOW_POLL", 30))
 MAIL = Path(os.environ.get("JOB_REPORT_MAIL", Path.home() / ".config" / "login-node" / "report-mail.env"))
 STORAGE = Path(os.environ.get("JOB_STORAGE", Path.home() / ".config" / "login-node" / "job-storage.env"))
 TOKEN_RENEWAL = 20 * 60                     # seconds; a token lives for an hour
-GUARD_MINUTES = 10                          # how long past its time cap the node lets a run live
+GUARD_MINUTES = 10                          # how long past its end the node lets a run live
+CAP_GRACE = tuple(map(float, os.environ.get("JOB_CAP_GRACE", "15,60").split(",")))     # minutes a job may go on past its time cap, its owner having been told: as long as the cap, within these
+GCE_CEILING_HOURS = 24                      # Google deletes a machine after so long, or twice the time cap: no extension goes beyond
 BALANCE_WARNING = float(os.environ.get("JOB_BALANCE_WARNING", 100))      # compute units; below it, say so
 TERMINAL = ("finished", "failed", "cancelled")
+EXTEND_PATIENCE = 120                       # seconds for a runner to confirm a raised time cap in its log
 IDLE_CPUS = 0.3                              # a machine that keeps fewer busy does nothing for its job: one busy process is 1
 IDLE_PULSES, IDLE_PULSES_TALKING = 3, 6     # so many of the runner's reports in a row (one every 5 minutes): silent, or still writing
 SILENT_MINUTES = 20                         # without any report from a runner: it, its machine or the connection is gone
 NO_MACHINE_MINUTES, LONG_WAIT_HOURS = 60, 8 # for a run whose turn has come, and for one in line
 DISK_FULL = 0.85
 NOTICE_PATIENCE = 30 * 60                   # seconds a notice of a stuck job waits for its agent before a person gets it
-OWNER = os.environ.get("JOB_OWNER") or None  # who is asking: a consumer's name, set once in its environment
+OWNER = os.environ.get("JOB_PROJECT") or os.environ.get("JOB_OWNER") or None  # who is asking: a consumer's name, set once in its environment
 
 
 def plain(name: str) -> bool:
@@ -519,9 +532,21 @@ class Local:
     def put(self, local: Path, suffix: str) -> None:
         shutil.copy2(local, f"{self.root}{suffix}")
 
-    def execute(self, limit: float | None) -> int:
-        return subprocess.run([sys.executable, str(RUNNER)], env=dict(os.environ, JOB_ROOT=str(self.root)), timeout=limit,
-                              stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+    def execute(self, limit) -> int:
+        """`limit()` is for how many seconds the runner may go on, as of now: the time cap can be raised meanwhile."""
+        began = time.monotonic()
+        process = subprocess.Popen([sys.executable, str(RUNNER)], env=dict(os.environ, JOB_ROOT=str(self.root)),
+                                   stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        try:
+            while process.poll() is None:
+                if limit() and time.monotonic() - began > limit():
+                    raise subprocess.TimeoutExpired("runner", limit())
+                time.sleep(0.2)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        return process.returncode
 
     def get(self, suffix: str, local: Path) -> bool:
         source = Path(f"{self.root}{suffix}")
@@ -531,6 +556,13 @@ class Local:
 
     def stop(self) -> None:
         Path(f"{self.root}.token").unlink(missing_ok=True)
+
+    @staticmethod
+    def send_cap(meta: dict, local: Path) -> bool:
+        target = Path(f"{RUNS / meta['id'] / 'root'}.cap")
+        shutil.copy2(local, f"{target}.new")
+        Path(f"{target}.new").replace(target)
+        return True
 
     @staticmethod
     def peek(run_id: str, path: str, local: Path) -> bool:
@@ -634,16 +666,20 @@ class Colab:
         if self.colab("upload", "--session", self.session, str(local), f"{self.root}{suffix}", timeout=900, attempts=6) != 0:
             raise RuntimeError(f"upload of {local.name} failed")
 
-    def execute(self, limit: float | None) -> int:
+    def execute(self, limit) -> int:
         """Run the runner on the runtime. `colab exec` can lose its connection, and then it may hang instead of
         ending (2026-12-14: before the runner was even sent, and the runtime idled until its time cap). The runner
         writes the time to ROOT.alive every 20 s, so what became of it can be asked of the runtime itself."""
-        deadline = time.monotonic() + limit if limit else None
+        start = time.monotonic()
+
+        def in_time() -> None:
+            if limit() and time.monotonic() - start > limit():
+                raise subprocess.TimeoutExpired("colab exec", limit())
         for attempt in range(1, EXEC_ATTEMPTS + 1):
-            code, lost = self.exec_once(deadline, limit)
+            code, lost = self.exec_once(in_time)
             if code == 0 and not lost:
                 return 0
-            began = self.follow(deadline, limit, patient=lost)
+            began = self.follow(in_time, patient=lost)
             if began is not None:
                 return 0 if began else 1
             if not lost:
@@ -655,7 +691,7 @@ class Colab:
         self.log.write(f"[job] {line}\n".encode())
         self.log.flush()
 
-    def exec_once(self, deadline: float | None, limit: float | None) -> tuple[int, bool]:
+    def exec_once(self, in_time) -> tuple[int, bool]:
         """One `colab exec`: its exit code, and whether its last words were that the connection was lost."""
         process = subprocess.Popen(["colab", "exec", "--session", self.session, "--timeout", "0", "--file", str(RUNNER)],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -676,8 +712,7 @@ class Colab:
             while process.poll() is None:
                 if lost() and time.monotonic() - heard["at"] > LOST_GRACE:
                     break
-                if deadline and time.monotonic() > deadline:
-                    raise subprocess.TimeoutExpired("colab exec", limit)
+                in_time()
                 time.sleep(0.5)
         finally:
             if process.poll() is None:
@@ -686,7 +721,7 @@ class Colab:
             reader.join(10)
         return process.returncode, lost()
 
-    def follow(self, deadline: float | None, limit: float | None, patient: bool) -> bool | None:
+    def follow(self, in_time, patient: bool) -> bool | None:
         """After `colab exec` ended badly: True once the runner has left its result, False if it was running and
         has fallen silent, None if it never began. While it lives it is waited for; only its log is missed."""
         local, beat, told = Path(f"{self.path}.alive"), None, False
@@ -707,8 +742,7 @@ class Colab:
                 if beat is not None and silent > SILENT_LIMIT:
                     self.say(f"the job on the runtime has given no sign of life for {silent / 60:.0f} minutes: the runtime is taken as lost")
                     return False
-                if deadline and time.monotonic() > deadline:
-                    raise subprocess.TimeoutExpired("colab exec", limit)
+                in_time()
                 time.sleep(FOLLOW_POLL)
         finally:
             local.unlink(missing_ok=True)
@@ -720,6 +754,11 @@ class Colab:
             return self.peek(self.session[len(SESSION_PREFIX):], suffix, local)
         except subprocess.TimeoutExpired:
             return False
+
+    @staticmethod
+    def send_cap(meta: dict, local: Path) -> bool:
+        return subprocess.run(["colab", "upload", "--session", SESSION_PREFIX + meta["id"], str(local), f"{COLAB_ROOT}.cap"],
+                              capture_output=True, timeout=180, stdin=subprocess.DEVNULL).returncode == 0
 
     def get(self, suffix: str, local: Path) -> bool:
         return self.colab("download", "--session", self.session, f"{self.root}{suffix}", str(local), timeout=900, attempts=3) == 0
@@ -1103,7 +1142,8 @@ class Gce:
 
     def create(self) -> None:
         meta, account = self.meta, storage()["JOB_BUCKET_ACCOUNT"]
-        minutes = meta["time_cap_minutes"] + GUARD_MINUTES + GCE_BOOT_MINUTES if meta.get("time_cap_minutes") else GCE_MAX_HOURS * 60
+        # Google's own end of the machine, should this node be gone. It is fixed here, so it leaves room to raise the cap.
+        minutes = max(GCE_CEILING_HOURS * 60, 2 * limit_of(meta) / 60) + GCE_BOOT_MINUTES if meta.get("time_cap_minutes") else GCE_MAX_HOURS * 60
         labels = "purpose=job" + (",owner=" + re.sub(r"[^a-z0-9_-]", "-", meta["owner"].lower())[:63] if meta.get("owner") else "")
         command = ["gcloud", "compute", "instances", "create", self.name, "--project", project(), "--machine-type", meta["machine"],
                    "--provisioning-model", "SPOT" if meta.get("spot", True) else "STANDARD",
@@ -1125,7 +1165,7 @@ class Gce:
                     self.log.flush()
                 if done.returncode == 0 or "already exists" in done.stderr:
                     self.zone, self.made = zone, time.monotonic()
-                    (self.run / "instance").write_text(json.dumps({"name": self.name, "zone": zone, "machine": meta["machine"]}) + "\n")
+                    (self.run / "instance").write_text(json.dumps({"name": self.name, "zone": zone, "machine": meta["machine"], "ceiling_minutes": minutes}) + "\n")
                     return
                 if full:
                     break
@@ -1176,7 +1216,7 @@ class Gce:
     def reported(self) -> bool:
         return bool(bucket_names(self.bucket, self.prefix + "/vm/done"))
 
-    def execute(self, limit: float | None) -> int:
+    def execute(self, limit) -> int:
         for number in range(1, GCE_MACHINES + 1):
             self.create()
             code = self.follow(limit)
@@ -1192,7 +1232,7 @@ class Gce:
             (self.run / "instance").unlink(missing_ok=True)
         raise RuntimeError("no machine could be prepared for this run: its setup and command never began (see the log)")
 
-    def follow(self, limit: float | None) -> int:
+    def follow(self, limit) -> int:
         """Until the machine has reported (0) or is lost (1)."""
         began, offset, unknown = time.monotonic(), 0, 0
         while True:
@@ -1212,8 +1252,8 @@ class Gce:
                     return 0
                 self.say(f"the machine is {status or 'gone'} and has not reported: it was taken back (a spot machine) or lost")
                 return 1
-            if limit and time.monotonic() - began > limit + GCE_BOOT_MINUTES * 60:
-                raise subprocess.TimeoutExpired("gce", limit)
+            if limit() and time.monotonic() - began > limit() + GCE_BOOT_MINUTES * 60:
+                raise subprocess.TimeoutExpired("gce", limit())
 
     def get(self, suffix: str, local: Path) -> bool:
         return bucket_get(self.bucket, f"{self.prefix}/vm/{suffix[1:]}", local)
@@ -1224,6 +1264,10 @@ class Gce:
         self.released()
         for name in bucket_names(self.bucket, self.prefix + "/in/") + bucket_names(self.bucket, self.prefix + "/vm/"):
             cloud("DELETE", bucket_url(self.bucket, name))
+
+    @staticmethod
+    def send_cap(meta: dict, local: Path) -> bool:
+        return bucket_put(meta["bucket"], f"runs/{meta['id']}/in/cap", local)
 
     @staticmethod
     def peek(run_id: str, path: str, local: Path) -> bool:
@@ -1393,7 +1437,8 @@ def dispatch(options=None) -> None:
 def shipped(meta: dict, run: Path) -> dict[str, Path]:
     """The files a run folder holds for its runtime: uploads, the patch and the script."""
     return {name: run / name for name in ["upload." + upload for upload in meta["uploads"]]
-            + (["patch"] if meta.get("patch") else []) + (["script"] if meta.get("script") else [])}
+            + (["patch"] if meta.get("patch") else []) + (["script"] if meta.get("script") else [])
+            + (["cap"] if (run / "cap").exists() else [])}
 
 
 class CacheOption(argparse.Action):
@@ -1458,7 +1503,7 @@ def most_it_costs(meta: dict, runs: int) -> str | None:
     if meta.get("pool"):
         return (f"{meta['machine']} {'spot' if meta['spot'] else 'on demand'}: ${hourly:.2f} an hour" + (f" x {runs} runtimes" if runs > 1 else "")
                 + ", for as long as tasks are left" + ("" if meta["pool"]["task_cap_minutes"] else f" (no --time-cap: a task may take up to {POOL_HOURS} h)"))
-    hours = (meta["time_cap_minutes"] + GUARD_MINUTES + GCE_BOOT_MINUTES) / 60 if meta.get("time_cap_minutes") else GCE_MAX_HOURS
+    hours = (limit_of(meta) / 60 + GCE_BOOT_MINUTES) / 60 if meta.get("time_cap_minutes") else GCE_MAX_HOURS
     return (f"{meta['machine']} {'spot' if meta['spot'] else 'on demand'}: ${hourly:.2f} an hour" + (f" x {runs} runs" if runs > 1 else "")
             + f", at most ${hourly * hours * runs:.2f}" + ("" if meta.get("time_cap_minutes") else f" (no --time-cap: {GCE_MAX_HOURS:g} h)")
             + ("; a spot machine can be taken back at any moment: --retry runs the job again, --on-demand avoids it" if meta["spot"] and not meta.get("retry") else ""))
@@ -1547,7 +1592,14 @@ def submit(options) -> None:
         sys.exit(f"job submit: {machine!r} is not a Compute Engine machine type (e2-standard-8, c3-highcpu-22, ...); see `job machines`")
     if options.backend != "gce" and (options.on_demand or options.disk):
         sys.exit("job submit: --on-demand and --disk are for --backend gce")
-    owner = options.owner or OWNER
+    owner, contact = options.owner or OWNER, contact_here()
+    if not owner:
+        sys.exit("job submit: which project is this job for? Give --project NAME, or --project auto-git for the name of the repository you are in, or set $JOB_PROJECT")
+    if owner == "auto-git":
+        sys.exit("job submit: --project auto-git is for a workstation, which knows the repository you are in; give the name here")
+    if contact.get("kind") == "agent" and options.backend != "local" and not options.time_cap:
+        sys.exit("job submit: an agent's job needs --time-cap MINUTES: how long you expect it to take at most (with --workers: one task). It is not killed at the cap: "
+                 f"you are told, and have {CAP_GRACE[0]:g} to {CAP_GRACE[1]:g} minutes (as long as the cap, within these) to look at it and raise the cap with `job extend ID MINUTES`")
     if owner and not plain(owner):
         sys.exit("job submit: an owner is a short name of letters, digits, - _ .")
     files = {"upload." + path.name: path for path in (Path(path).resolve(strict=True) for path in options.upload)}
@@ -1568,7 +1620,9 @@ def submit(options) -> None:
             "time_cap_minutes": options.time_cap, "bucket": bucket, "caches": caches,
             "data": data, "data_save": data_save, "require_cpu": options.require_cpu,
             "checkpoint_minutes": options.checkpoint or (GCE_CHECKPOINT if options.backend == "gce" else None),
-            "patch": bool(options.patch), "retry": options.retry, "contact": contact_here()}
+            "patch": bool(options.patch), "retry": options.retry, "contact": contact}
+    if options.time_cap:
+        meta["cap_grace_minutes"] = grace_for(options.time_cap)
     if options.backend == "gce":
         meta.update(spot=not options.on_demand, disk_gb=options.disk)
     if options.workers:         # the cap is a task's; the runtime lives on and takes the next one
@@ -1654,6 +1708,9 @@ def run(options) -> None:
         backend = BACKENDS[meta["backend"]](meta, directory, log)
         try:
             emit(meta, "started")
+            if cap_of(meta) and "cap_grace_minutes" not in meta:        # submitted before a cap had a grace
+                meta["cap_grace_minutes"] = grace_for(cap_of(meta))
+                (directory / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
             if meta.get("pool") and not pool_open(meta):
                 raise NothingLeft()
             backend.start()
@@ -1664,6 +1721,8 @@ def run(options) -> None:
                 backend.put(directory / "patch", ".patch")
             if meta.get("script"):
                 backend.put(directory / "script", ".script")
+            if (directory / "cap").exists():        # raised while it was in line
+                backend.put(directory / "cap", ".cap")
             renewal = threading.Event()
             if meta.get("bucket") and backend.needs_token:
                 account = storage()["JOB_BUCKET_ACCOUNT"]
@@ -1689,9 +1748,8 @@ def run(options) -> None:
                             number += 1
                     piece.unlink(missing_ok=True)
                     more["cache_upload_seconds"] = round(more.get("cache_upload_seconds", 0) + time.monotonic() - clock, 1)
-            limit = (meta["time_cap_minutes"] + GUARD_MINUTES) * 60 if meta["time_cap_minutes"] else None
             try:
-                executed = backend.execute(limit)
+                executed = backend.execute(lambda: limit_of(meta))
             finally:
                 renewal.set()
             if backend.get(".result.json", directory / "result.json"):
@@ -1861,14 +1919,75 @@ def cancel_run(run_id: str) -> None:
         print(f"{run_id}: removed from the queue")
 
 
-def cancel(options) -> None:
+def owned(options, verb: str) -> dict | None:
+    """The array of that ID, None for a run; ends here if there is neither or it is another project's."""
     array = array_of(options.id)
     if not array and not (RUNS / options.id).is_dir():
-        sys.exit(f"job cancel: no run or array {options.id}")
+        sys.exit(f"job {verb}: no run or array {options.id}")
     owner = (array or json.loads((RUNS / options.id / "meta.json").read_text())).get("owner")
     if owner and owner != OWNER and not options.force:
-        sys.exit(f"job cancel: {options.id} belongs to {owner}" + (f", and you are {OWNER}" if OWNER else " (JOB_OWNER is not set here)")
-                 + "; --force cancels it all the same")
+        sys.exit(f"job {verb}: {options.id} belongs to {owner}" + (f", and you are {OWNER}" if OWNER else " (JOB_PROJECT is not set here)")
+                 + f"; --force {verb}s it all the same")
+    return array
+
+
+def extend(options) -> None:
+    """Raise the time cap of a run, or of every run of an array that has not ended, and see that the runtime took it."""
+    array = owned(options, "extend")
+    if not 1 <= options.minutes <= 10080:
+        sys.exit("job extend ID MINUTES: the minutes to add to its time cap")
+    live = [run_id for run_id in (array["members"] if array else [options.id]) if state_of(run_id).get("state") not in TERMINAL]
+    if not live:
+        sys.exit(f"{options.id} has already ended")
+    failed, asked = False, []
+    for run_id in live:
+        run, meta = RUNS / run_id, spec_of(run_id)
+        cap, began = cap_of(meta), (RUNS / run_id / "pid").exists()
+        if not cap:
+            print(f"{run_id}: it has no time cap to raise")
+            continue
+        if began and not meta.get("cap_grace_minutes"):
+            print(f"{run_id}: it began before a time cap could be raised, and ends at {cap:g} minutes")
+            failed = True
+            continue
+        got, raised = machine_since(run_id, meta), cap + options.minutes
+        try:
+            ceiling = json.loads((run / "instance").read_text()).get("ceiling_minutes")
+        except (OSError, ValueError):
+            ceiling = None
+        before = (run / "cap").read_text() if (run / "cap").exists() else None
+        (run / "cap.new").write_text(f"{raised:g}\n")
+        (run / "cap.new").replace(run / "cap")
+        sent = None
+        if ceiling and limit_of(meta) / 60 > ceiling:
+            sent = f"its machine is deleted by Google {ceiling / 60:.0f} hours after it was made, and that cannot be moved: {(ceiling - limit_of(meta) / 60 + options.minutes):.0f} minutes more are possible at most"
+        elif got:
+            try:
+                sent = None if BACKENDS[meta["backend"]].send_cap(meta, run / "cap") else "its runtime could not be reached"
+            except (OSError, subprocess.TimeoutExpired):
+                sent = "its runtime could not be reached"
+        if sent:
+            (run / "cap").write_text(before) if before else (run / "cap").unlink()
+            print(f"{run_id}: not extended: {sent}")
+            failed = True
+        elif got:
+            asked.append((run_id, meta, raised))
+        else:
+            print(f"{run_id}: its time cap is now {raised:g} minutes; it has not started yet")
+    until = time.monotonic() + EXTEND_PATIENCE
+    for run_id, meta, raised in asked:
+        while not any(line.startswith(f"[job] the time cap is now {raised:g} minutes") for line in log_lines(run_id, 1 << 20)) and time.monotonic() < until:
+            time.sleep(1)
+        taken = any(line.startswith(f"[job] the time cap is now {raised:g} minutes") for line in log_lines(run_id, 1 << 20))
+        stopped = "" if meta.get("pool") else ", stopped at " + time.strftime("%H:%M UTC", time.gmtime(machine_since(run_id, meta) + (raised + meta["cap_grace_minutes"]) * 60)) + " if it still runs"
+        print(f"{run_id}: its time cap is now {raised:g} minutes" + (" a task" if meta.get("pool") else "") + stopped
+              + ("" if taken else "; sent, but the runner has not confirmed it in its log: look again with `job log`"))
+        failed = failed or not taken
+    sys.exit(1 if failed else 0)
+
+
+def cancel(options) -> None:
+    array = owned(options, "cancel")
     live = [run_id for run_id in (array["members"] if array else [options.id]) if state_of(run_id).get("state") not in TERMINAL]
     if not live:
         sys.exit(f"{options.id} has already ended")
@@ -2143,7 +2262,7 @@ def where(options) -> None:
         if got is None:
             return f"{run_id} ({who(meta)}; {machine_of(meta)}, no machine yet)"
         since = f", {(time.time() - got) / 60:.0f} min"
-        cap = f" of at most {meta['time_cap_minutes']:g}" if meta.get("time_cap_minutes") else ", no cap"
+        cap = f", {cap_of(meta):g} a task" if meta.get("pool") and cap_of(meta) else f", cap {cap_of(meta):g}" if cap_of(meta) else ", no cap"
         beats = pulses(run_id)
         use = f", uses {beats[-1]['busy']:g} of {beats[-1]['cpus']} CPUs" if beats and beats[-1].get("busy") is not None else ""
         return f"{run_id} ({who(meta)}; {machine_of(meta)}{since}{cap}{use})"
@@ -2601,6 +2720,26 @@ def send_mail(subject: str, text: str, to: str | None = None, page: str | None =
         server.send_message(message)
 
 
+def cap_of(meta: dict) -> float | None:
+    """A run's time cap in minutes as it is now (in a shared queue: a task's), raised or not."""
+    try:
+        return float((RUNS / meta["id"] / "cap").read_text())
+    except (OSError, ValueError):
+        return meta["pool"]["task_cap_minutes"] if meta.get("pool") else meta.get("time_cap_minutes")
+
+
+def limit_of(meta: dict) -> float | None:
+    """For how many seconds the node lets a run's runtime work, as of now."""
+    if not meta.get("time_cap_minutes"):
+        return None
+    first = meta["pool"]["task_cap_minutes"] if meta.get("pool") else meta["time_cap_minutes"]
+    return (meta["time_cap_minutes"] + ((cap_of(meta) or 0) - first if first else 0) + (meta.get("cap_grace_minutes") or 0) + GUARD_MINUTES) * 60
+
+
+def grace_for(cap: float) -> float:
+    return min(max(cap, CAP_GRACE[0]), CAP_GRACE[1])
+
+
 def machine_since(run_id: str, meta: dict) -> float | None:
     """When a run got its machine; None while it waits for one. A Colab run from before that was noted: when it began."""
     run = RUNS / run_id
@@ -2622,6 +2761,14 @@ def pulses(run_id: str) -> list[dict]:
     return found
 
 
+def doing_now(beats: list[dict]) -> str:
+    """A sentence on what a runner last said of its machine, for whoever has to decide about the job."""
+    if not beats or beats[-1].get("busy") is None:
+        return "Its CPU use is not known. "
+    hour = [beat["busy"] for beat in beats[-6:] if beat.get("busy") is not None]
+    return f"It used {sum(hour) / len(hour):.1f} of {beats[-1]['cpus']} CPUs over the last {len(hour) * 5} minutes, and last wrote output {(time.time() - beats[-1]['time'] + beats[-1]['quiet']) / 60:.0f} minutes ago. "
+
+
 def trouble_of(run_id: str, meta: dict, waiting: bool) -> tuple[str, str] | None:
     """What is wrong with a run that has not ended, if anything: a word for it and a sentence."""
     run, now = RUNS / run_id, time.time()
@@ -2636,7 +2783,16 @@ def trouble_of(run_id: str, meta: dict, waiting: bool) -> tuple[str, str] | None
     if up is None:
         since = minutes("pid") or 0
         return ("no-machine", f"it began {since:.0f} minutes ago and Google has given it no {machine} yet") if since > (NO_MACHINE_MINUTES if meta["backend"] == "gce" else LONG_WAIT_HOURS * 60) else None      # on Colab the fourth run always waits
-    beats, cap = pulses(run_id), meta.get("time_cap_minutes")
+    beats, cap, soft = pulses(run_id), cap_of(meta), meta.get("cap_grace_minutes")
+    if soft and not meta.get("pool") and up > cap:
+        return "over-cap", (f"it has run for {up:.0f} minutes and its time cap is {cap:g}. " + doing_now(beats) + f"It is stopped at {time.strftime('%H:%M UTC', time.gmtime(got + (cap + soft) * 60))} "
+                            f"unless you raise the cap: `job extend {run_id} MINUTES` adds that many")
+    if soft and meta.get("pool") and beats and beats[-1].get("over_cap") and now - beats[-1]["time"] < SILENT_MINUTES * 60:
+        tasks = beats[-1]["over_cap"]
+        oldest = max(tasks, key=tasks.get)
+        return "over-cap", (f"of its tasks, {', '.join(f't{task} ({age} min)' for task, age in tasks.items())} have run longer than the time cap of {cap:g} minutes. " + doing_now(beats)
+                            + f"Task {oldest} is stopped at about {time.strftime('%H:%M UTC', time.gmtime(beats[-1]['time'] + (cap + soft - tasks[oldest]) * 60))} "
+                            f"unless you raise the cap: `job extend {run_id} MINUTES` adds that many, for every task of this run")
     if beats:
         age = (now - beats[-1]["time"]) / 60
         if age > SILENT_MINUTES and meta["backend"] == "gce":       # a Colab run whose connection was lost goes on unheard: see Colab.follow
@@ -2655,7 +2811,7 @@ def trouble_of(run_id: str, meta: dict, waiting: bool) -> tuple[str, str] | None
                             + (f"it has written nothing for {quiet:.0f} minutes" if quiet >= 10 else "it still writes output"))
     elif up > SILENT_MINUTES + 10 and meta["backend"] == "gce" and meta.get("contact") and (minutes("log") or 0) > SILENT_MINUTES:      # a run of before there was a pulse says none
         return "silent", f"its {machine} has been up for {up:.0f} minutes and its job has reported nothing"
-    if cap and up > cap + 25:
+    if cap and not soft and not meta.get("pool") and up > cap + 25:
         return "over-cap", f"it has run for {up:.0f} minutes and its cap is {cap:g}"
     return None
 
@@ -2708,7 +2864,7 @@ def troubles() -> list[dict]:
                 meta = spec_of(task["id"])
                 wrong = trouble_of(task["id"], meta, bool(waiting)) if meta else None
                 if wrong:
-                    found.append({"id": task["id"], "what": wrong[0], "why": wrong[1], "owner": meta.get("owner"), "contact": meta.get("contact")})
+                    found.append({"id": task["id"], "what": wrong[0], "why": wrong[1], "owner": meta.get("owner"), "contact": meta.get("contact"), "cap": cap_of(meta)})
     return found
 
 
@@ -2785,7 +2941,7 @@ def tell(notice: dict) -> bool:
                 continue
         if contact.get("remote") and push(contact["remote"], notice["text"]):
             return True
-        if not notice["stuck"] or time.time() - notice["made"] < NOTICE_PATIENCE:
+        if not notice["stuck"] or not notice.get("urgent") and time.time() - notice["made"] < NOTICE_PATIENCE:
             return False
     elif not contact and not notice["stuck"]:
         return True                 # a run of before jobs said whom to tell: its end is in the report
@@ -2809,17 +2965,17 @@ def check(options) -> None:
             before = {"known": {}, "read": EVENTS.stat().st_size if EVENTS.exists() else 0}
         now, number = time.time(), 0
 
-        def post(subject: str, text: str, stuck: bool, owner=None, contact=None) -> None:
+        def post(subject: str, text: str, stuck: bool, owner=None, contact=None, urgent: bool = False) -> None:
             nonlocal number
             number += 1
-            notice = {"made": now, "subject": subject, "stuck": stuck, "owner": owner, "contact": contact,
+            notice = {"made": now, "subject": subject, "stuck": stuck, "urgent": urgent, "owner": owner, "contact": contact,
                       "text": f"[automatic notice of the login node, {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))}] {text}"}
             (outbox / f"{now:.0f}-{number}.json").write_text(json.dumps(notice, indent=1) + "\n")
         told = {key: seen for key, seen in before["known"].items()
                 if (now - seen < 6 * 3600 if key.startswith("None ") else state_of(key.split(" ")[0]).get("state") not in TERMINAL)}
         fresh: dict[str, list[dict]] = {}
         for item in troubles():
-            key = f"{item['id']} {item['what']}"
+            key = f"{item['id']} {item['what']}" + (f" {item['cap']:g}" if item["what"] == "over-cap" and item.get("cap") else "")     # told again at the next cap
             if key not in told:
                 fresh.setdefault(json.dumps([item.get("owner"), item.get("contact")]) if item["id"] else "", []).append(item)
             told[key] = now
@@ -2833,8 +2989,8 @@ def check(options) -> None:
             lines = [f"- {alike[0]['id']}" + (f" and {len(alike) - 1} more of its array" if len(alike) > 1 else "") + f": {alike[0]['why']}" for alike in kinds.values()]
             first = items[0]
             post(f"{first['id']}" + (f" and {len(items) - 1} more" if len(items) > 1 else "") + f" may need a look ({first['what']})",
-                 "Jobs of yours may need a look; nothing was cancelled.\n" + "\n".join(lines) + "\n`job log ID` and `job peek ID` show what one does, `job cancel ID` ends it.",
-                 True, first.get("owner"), first.get("contact"))
+                 "Jobs of yours may need a look; nothing was stopped so far.\n" + "\n".join(lines) + "\n`job log ID` and `job peek ID` show what one does, `job cancel ID` ends it.",
+                 True, first.get("owner"), first.get("contact"), urgent=any(item["what"] == "over-cap" for item in items))
         read = before["read"]
         if EVENTS.exists():
             with open(EVENTS, "rb") as stream:
@@ -2900,7 +3056,7 @@ def main() -> None:
     s.add_argument("--name"); s.add_argument("--backend", choices=("colab", "gce", "local", "any"), default="colab")
     s.add_argument("--machine"); s.add_argument("--high-mem", action="store_true")
     s.add_argument("--on-demand", action="store_true"); s.add_argument("--disk", type=int, metavar="GB")
-    s.add_argument("--owner"); s.add_argument("--repo"); s.add_argument("--rev")
+    s.add_argument("--project", "--owner", dest="owner"); s.add_argument("--repo"); s.add_argument("--rev")
     s.add_argument("--setup", action="append", default=[], metavar="CMD"); s.add_argument("--script", metavar="FILE")
     s.add_argument("--data", action="append", default=[], metavar="NAME:PATH")
     s.add_argument("--data-save", action="append", default=[], metavar="NAME:PATH")
@@ -2916,11 +3072,12 @@ def main() -> None:
     s.add_argument("--cache-save", action=CacheOption, nargs=0)
     s.add_argument("--no-cache-save", action="store_true", help=argparse.SUPPRESS)      # the default now; accepted for old callers
     s.add_argument("command", nargs=argparse.REMAINDER)
-    p = commands.add_parser("ls", aliases=["list"]); p.set_defaults(action=ls); p.add_argument("--mine", action="store_true"); p.add_argument("--owner")
+    p = commands.add_parser("ls", aliases=["list"]); p.set_defaults(action=ls); p.add_argument("--mine", action="store_true"); p.add_argument("--project", "--owner", dest="owner")
     p = commands.add_parser("status"); p.set_defaults(action=status); p.add_argument("id")
     p.add_argument("--tasks", action="store_true"); p.add_argument("--json", action="store_true"); p.add_argument("--field", metavar="NAME")
     p = commands.add_parser("_pull"); p.set_defaults(action=pull); p.add_argument("id")
     p = commands.add_parser("cancel"); p.set_defaults(action=cancel); p.add_argument("id"); p.add_argument("--force", action="store_true")
+    p = commands.add_parser("extend"); p.set_defaults(action=extend); p.add_argument("id"); p.add_argument("minutes", type=float); p.add_argument("--force", action="store_true")
     p = commands.add_parser("peek"); p.set_defaults(action=peek); p.add_argument("id"); p.add_argument("path", nargs="?")
     p.add_argument("-n", "--lines", type=int, default=40)
     p = commands.add_parser("data"); p.set_defaults(action=data)

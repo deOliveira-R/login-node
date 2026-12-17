@@ -16,10 +16,10 @@ computation runs elsewhere (Colab runtimes, GCE workers).
   job submit --repo URL --rev REV [--setup CMD]... [--env K=V] [--high-mem]
              [--cache KEY --cache-path PATH [--cache-save]]... [--data NAME:PATH]
              [--time-cap MINUTES] [--checkpoint MINUTES] [--require-cpu PATTERN]
-             [--patch FILE] [--array N [--pack K [--workers M]]] [--retry] [--owner WHO]
+             [--patch FILE] [--array N [--pack K [--workers M]]] [--retry] --project NAME
              [--backend colab|gce] [--machine NAME] [--on-demand]
              (-- COMMAND | --script FILE [-- ARGUMENTS])
-  job ls | status ID | log [-f] ID | peek ID [PATH] | wait ID | cancel ID
+  job ls | status ID | log [-f] ID | peek ID [PATH] | wait ID | cancel ID | extend ID MINUTES
   job watch | usage | machines | sweep | cache ls | data ls | data put NAME DIR
   ```
 
@@ -77,7 +77,12 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     Claude Code). An agent not reached within half an hour: a mail to the user.
   - `job status ID --tasks` is a line per task, `job status ID --field NAME` one
     fact; `job fetch ID-tN` brings one task while the rest still run.
-  - A run has an owner (`--owner`, or `$JOB_OWNER`); `job ls --mine` lists
+  - The time cap is not a guillotine: at the cap the job's agent or person is told
+    what it is doing, and it is stopped only when as long again has passed (15 to
+    60 minutes) and nobody raised the cap with `job extend ID MINUTES`. An agent's
+    job must have a cap.
+  - A run belongs to a project (`--project NAME`, or `$JOB_PROJECT`; from a
+    workstation `--project auto-git` takes the repository's name); `job ls --mine` lists
     one's own and `job cancel` refuses another's without `--force`.
 
   Every state change is one JSON line in `~/jobs/events.jsonl`, the single

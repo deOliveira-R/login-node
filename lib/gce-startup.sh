@@ -43,7 +43,9 @@ for name in $(metadata attributes/job-files); do
   curl --silent --fail --retry 3 --header "@$ROOT.header" --output "$ROOT.$name" "$OBJECTS/in/$name" ||
     echo "[job] could not fetch $name from the bucket" >> "$ROOT.log"
 done
-( while sleep 20; do put "$ROOT.log" log; put "$ROOT.files" files; done ) &
+# A time cap raised while the job runs (`job extend`) is an object the node writes; until then there is none.
+newer_cap() { curl --silent --fail --header "@$ROOT.header" --output "$ROOT.cap.new" "$OBJECTS/in/cap" && mv "$ROOT.cap.new" "$ROOT.cap"; }
+( while sleep 20; do put "$ROOT.log" log; put "$ROOT.files" files; newer_cap; done ) &
 reporter=$!
 
 {

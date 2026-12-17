@@ -48,7 +48,8 @@ class JobCase(unittest.TestCase):
     def setUpClass(cls):
         cls.root = Path(tempfile.mkdtemp(prefix="job-test-"))
         cls.jobs = cls.root / "jobs"
-        cls.env = dict(os.environ, JOBS_DIR=str(cls.jobs), JOB_STORAGE="/nonexistent", JOB_REPORT_MAIL="/nonexistent",
+        cls.env = dict({key: value for key, value in os.environ.items() if not key.startswith("CLAUDE")},       # a person's jobs, also when an agent runs this
+                       JOBS_DIR=str(cls.jobs), JOB_STORAGE="/nonexistent", JOB_REPORT_MAIL="/nonexistent", JOB_PROJECT="tester", JOB_CAP_GRACE="0.05,0.05", JOB_CAP_LOOK="0.5",
                        PATH=f"{Path.home()}/.local/bin:{os.environ['PATH']}", XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
         cls.repo = make_repository(cls.root)
 
@@ -114,6 +115,45 @@ class Basics(JobCase):
         run_id, state = self.run_job("--time-cap", "0.05", "--", "sleep 300")
         self.assertEqual((state["exit_code"], state["timed_out"]), (124, True))
         self.assertLess(state["seconds"], 60)
+
+    def test_a_raised_time_cap_lets_the_job_finish(self):
+        run_id = self.submit("--time-cap", "0.1", "--", "sleep 20; echo survived")
+        while not (self.jobs / "runs" / run_id / "log").exists() or "[job] command" not in self.log(run_id):
+            time.sleep(0.2)
+        self.assertNotEqual(self.job("extend", run_id, "0").returncode, 0)
+        done = self.job("extend", run_id, "2")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("2.1 minutes", done.stdout)
+        self.assertEqual(self.wait(run_id)["state"], "finished")
+        self.assertIn("survived", self.log(run_id))
+        self.assertNotEqual(self.job("extend", run_id, "2").returncode, 0)      # it has ended
+
+    def test_a_shared_queue_s_task_cap_can_be_raised(self):
+        array_id = self.submit("--time-cap", "0.1", "--array", "2", "--pack", "1", "--workers", "1", "--", "sleep $((JOB_TASK == 1 ? 20 : 1))")
+        run_id = array_id + "-w1"
+        while not (self.jobs / "runs" / run_id / "log").exists() or "task 1: began" not in self.log(run_id):
+            time.sleep(0.2)
+        done = self.job("extend", array_id, "2")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.wait(array_id)["state"], "finished")
+
+    def test_a_cap_raised_in_line_goes_with_the_run(self):
+        first = self.submit("--time-cap", "1", "--", "sleep 8")
+        run_id = self.submit("--time-cap", "0.05", "--", "sleep 12")
+        self.job("extend", run_id, "1")
+        self.assertEqual(self.wait(run_id)["state"], "finished")
+        self.wait(first)
+
+    def test_a_project_is_required_and_an_agent_s_time_cap(self):
+        self.env = {key: value for key, value in self.env.items() if key not in ("JOB_PROJECT", "JOB_OWNER")}
+        for project in ((), ("--project", "auto-git")):
+            done = self.job("submit", "--backend", "local", *project, "--", "true")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("--project", done.stderr)
+        self.env["JOB_CONTACT"] = json.dumps({"kind": "agent", "session": "S"})
+        done = self.job("submit", "--backend", "colab", "--project", "p", "--", "true")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--time-cap", done.stderr)
 
     def test_an_uploaded_file_is_beside_the_work(self):
         source = self.root / "payload.txt"
@@ -210,7 +250,7 @@ class Basics(JobCase):
         run_id = self.submit("--owner", "alice", "--", "sleep 300")
         self.assertIn(run_id, self.job("ls", "--owner", "alice").stdout)
         self.assertNotIn(run_id, self.job("ls", "--owner", "bob").stdout)
-        self.env["JOB_OWNER"] = "bob"
+        self.env = {key: value for key, value in self.env.items() if key != "JOB_PROJECT"} | {"JOB_OWNER": "bob"}
         try:
             self.assertNotIn(run_id, self.job("ls", "--mine").stdout)
             refused = self.job("cancel", run_id)
@@ -843,7 +883,7 @@ class Machines(unittest.TestCase):
             spec = {"id": "r", "command": command, "pool": {"array": "a", "of": 4, "at_once": 2, "folder": folder + "/store"}}
             (Path(folder) / "store").mkdir()
             result = {"machine": {"memory_mb": 1000}}
-            runner.shell_pool(Path(folder) / "root", spec, command, Path(folder), dict(os.environ), time.monotonic() + 600, out, result)
+            runner.shell_pool(Path(folder) / "root", spec, command, Path(folder), dict(os.environ), runner.Cap(Path(folder) / "root", spec | {"time_cap_minutes": 10}, time.monotonic()), out, result)
             tasks = result["tasks"]
             self.assertEqual([tasks[str(number)]["exit_code"] for number in range(1, 5)], [0, 137, 0, 0])
             self.assertIn("then run alone", tasks["1"]["note"])
@@ -952,6 +992,32 @@ class Health(unittest.TestCase):
         self.assertEqual(self.verdict("m", [works], up=500, time_cap_minutes=240, backend="colab", contact={"kind": "user"}), "no-machine")
         self.assertEqual(self.verdict("i", [works], up=200, time_cap_minutes=120), "over-cap")
         self.assertIsNone(self.verdict("j", [], up=200))                                    # of before runs said whom to tell: no report is no sign
+
+    def test_at_its_cap_a_job_is_told_of_and_again_at_the_next(self):
+        works, posts = {"busy": 1.0, "quiet": 60}, []
+        spec = self.run_of("cap", [works], up=130, time_cap_minutes=120, cap_grace_minutes=60, contact={"kind": "user"})
+        what, why = self.job.trouble_of("cap", spec, False)
+        self.assertEqual(what, "over-cap")
+        self.assertIn("job extend cap MINUTES", why)
+        self.assertIn("1.0 of 8 CPUs", why)
+
+        def check() -> None:
+            found = self.job.trouble_of("cap", spec, False)
+            with mock.patch.multiple(self.job, troubles=lambda: [{"id": "cap", "what": found[0], "why": found[1], "contact": {"kind": "agent", "session": "gone"}, "cap": self.job.cap_of(spec)}] if found else [],
+                                     send_mail=lambda subject, *rest: posts.append(subject)):
+                self.job.check(None)
+        check()
+        check()
+        self.assertEqual(len(posts), 1)                 # at once, though it is an agent's: it is urgent
+        (self.root / "runs" / "cap" / "cap").write_text("240\n")
+        self.assertIsNone(self.job.trouble_of("cap", spec, False))
+        check()
+        (self.root / "runs" / "cap" / "cap").write_text("125\n")
+        check()
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(self.job.limit_of(spec), (125 + 60 + self.job.GUARD_MINUTES) * 60)
+        pool = self.run_of("pool", [works | {"over_cap": {"7": 70}}], up=300, time_cap_minutes=720, cap_grace_minutes=60, pool={"task_cap_minutes": 60, "array": "a"}, contact={"kind": "user"})
+        self.assertIn("t7 (70 min)", self.job.trouble_of("pool", pool, False)[1])
 
     def test_a_long_wait_is_trouble(self):
         spec = self.run_of("w", [])
@@ -1125,6 +1191,13 @@ class Client(unittest.TestCase):
                 self.client.with_profiles(["--profile", "bad"])
         finally:
             os.chdir(before)
+
+    def test_project_git_is_the_repository_s_name(self):
+        for address, name in (("git@github.com:me/My_Tool.git", "my_tool"), ("https://example.invalid/me/Some%20Thing/", "some-20thing"), ("https://example.invalid/me/login-node", "login-node")):
+            with mock.patch.object(self.client.subprocess, "run", return_value=mock.Mock(stdout=address + "\n")):
+                self.assertEqual(self.client.project_here(Path("/x")), name)
+        with mock.patch.object(self.client.subprocess, "run", return_value=mock.Mock(stdout="")):
+            self.assertRaises(SystemExit, self.client.project_here, Path("/x"))
 
     def test_fetch_copies_nothing_but_a_runs_folder(self):
         with mock.patch.object(self.client, "ssh") as ssh, mock.patch.object(self.client.subprocess, "run") as copied:
