@@ -144,8 +144,13 @@ $JOB_TASK and the verdict are as with --pack.
     beside others runs once more, alone, when its runtime has nothing else to do.
 
 `--retry` queues the job once more (as ID-r1) if it fails for a reason that is
-not its own: the runtime or a transfer was lost. A failing command, a time cap
-and a refused allocation are never retried.
+not its own: the runtime or a transfer was lost, or the network failed in the
+clone. A failing command, a time cap and a refused allocation are never retried.
+
+A clone that the network fails (a timeout, a reset connection, a server error)
+is tried again on the same runtime, four times in all with pauses of 10, 30 and
+60 s. If it still fails, the job's event says "infrastructure". A repository or a
+revision that is not there, and one the runtime may not read, fail at once.
 
 `--checkpoint MINUTES` copies $JOB_OUT to the bucket at that interval while the
 job runs. If the runtime is then lost, the run's out/ is what the last
@@ -440,7 +445,7 @@ def pool_tasks(array: dict) -> dict[str, dict]:
     over = all(state.get("state") in TERMINAL for state in states.values())
     why = next((state for state in reversed(states.values()) if state.get("state") == "failed" and (state.get("failed_stage") not in (None, "command") or state.get("note"))), {})
     missing = ({"state": "submitted"} if not over else {"state": "cancelled"} if any(state["state"] == "cancelled" for state in states.values()) else
-               {"state": "failed", "note": "no runtime ran this task" + (f": {why.get('note') or 'they failed in stage ' + why['failed_stage']}" if why else ""), "infrastructure": not why.get("failed_stage")})
+               {"state": "failed", "note": "no runtime ran this task" + (f": {why.get('note') or 'they failed in stage ' + why['failed_stage']}" if why else ""), "infrastructure": not why.get("failed_stage") or bool(why.get("infrastructure"))})
     return {f"{array['id']}-t{task}": found.get(task) or dict(missing) for task in range(1, array["tasks"] + 1)}
 
 
@@ -1755,7 +1760,9 @@ def run(options) -> None:
             if backend.get(".result.json", directory / "result.json"):
                 result = json.loads((directory / "result.json").read_text())
                 code = result["exit_code"]
-                more.update({key: result[key] for key in ("failed_stage", "timed_out") if result.get(key)})
+                more.update({key: result[key] for key in ("failed_stage", "timed_out", "infrastructure") if result.get(key)})
+                if result.get("infrastructure"):        # the runner says so of a clone the network failed, try after try
+                    more["note"] = f"the network failed in stage {result.get('failed_stage')}, which is not the job's own failure"
                 machine, command = result.get("machine", {}), result.get("stages", {}).get("command", {})
                 more.update({key: value for key, value in (("cpu_model", machine.get("cpu_model")), ("gpus", machine.get("gpus")),
                                                            ("cores_used", command.get("cores_used")), ("cpu_seconds", command.get("cpu_seconds")),
@@ -3014,7 +3021,8 @@ def check(options) -> None:
                 if waited.exists() and waited.stat().st_mtime > ended - 30:
                     continue
                 said = (f"{len(event['failed'])} of its {event['tasks']} tasks failed" if event.get("array") else
-                        f"exit {event.get('exit_code')}" + (f" in {event['failed_stage']}" if event.get("failed_stage") else "") + (f"; {event['note']}" if event.get("note") else ""))
+                        ("infrastructure, not your job's own failure: " if event.get("infrastructure") else "")
+                        + f"exit {event.get('exit_code')}" + (f" in {event['failed_stage']}" if event.get("failed_stage") else "") + (f"; {event['note']}" if event.get("note") else ""))
                 ended_badly.setdefault(json.dumps([spec.get("owner"), spec.get("contact")]), []).append((event["id"], said, spec))
             for jobs in ended_badly.values():
                 name, _, spec = jobs[0]

@@ -38,6 +38,12 @@ CHUNK = 64 << 20         # a cache kept on the node travels in pieces: one large
 TIMED_OUT = 124          # the exit code `timeout` uses, for a job stopped by its time cap
 WRONG_MACHINE = 75       # EX_TEMPFAIL: the machine is not the kind the job required
 CAP_LOOK = float(os.environ.get("JOB_CAP_LOOK", 10))          # seconds between looks for a raised time cap
+CLONE_PAUSES = [float(each) for each in os.environ.get("JOB_CLONE_PAUSES", "10,30,60").split(",") if each]      # seconds before each further try of a clone the network failed
+# What git says when the network or the host failed, and what it says when the job asked for something that is not
+# there or not allowed: the second is never tried again, whatever else is said with it.
+NETWORK_FAULT = re.compile(r"unable to access|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly|[Cc]onnection (reset|timed out|refused|closed)"
+                           r"|Could not resolve host|[Tt]imed? ?out|returned error: (5\d\d|408|429)")
+OWN_FAULT = re.compile(r"not found|could not read Username|Authentication failed|Permission denied|not our ref|couldn't find remote ref|returned error: 4(?!08|29)\d\d")
 PULSE_MINUTES = float(os.environ.get("JOB_PULSE_MINUTES", 5))
 POOL_LOOK = float(os.environ.get("JOB_POOL_LOOK", 60))         # seconds between two looks for tasks of a shared queue, when there was none
 POOL_SILENT = float(os.environ.get("JOB_POOL_SILENT", 900))    # a bucket that says nothing for so long ends a runtime that has nothing to do
@@ -724,13 +730,31 @@ def main() -> None:
                     if spec.get("rev") else 'git -C src checkout --quiet --force --detach origin/HEAD')
         fetch = ('git -C src remote set-url origin "$JOB_REPO" && git -C src fetch --quiet --prune --tags --filter=blob:none origin'
                  ' "+refs/heads/*:refs/remotes/origin/*" && git -C src remote set-head origin --auto >/dev/null && ')
-        if (source / ".git").exists():      # a restored checkout: move it to the revision, touching only what changed
-            # (--force: a tracked file an earlier job modified goes back to what the revision says)
-            clone = fetch + checkout
-        elif source.exists():               # restored files without a checkout (a build directory alone): make the checkout around them
-            clone = 'git -C src init --quiet && git -C src remote add origin "$JOB_REPO" && ' + fetch + checkout
-        else:
-            clone = 'git clone --quiet --filter=blob:none --no-checkout "$JOB_REPO" src && ' + checkout
+
+        def clone_line() -> str:            # by what is on the disk now: a try that failed half way has changed it
+            if (source / ".git").exists():      # a restored checkout: move it to the revision, touching only what changed
+                # (--force: a tracked file an earlier job modified goes back to what the revision says)
+                return fetch + checkout
+            if source.exists():             # restored files without a checkout (a build directory alone): make the checkout around them
+                return 'git -C src init --quiet && git -C src remote add origin "$JOB_REPO" && ' + fetch + checkout
+            return 'git clone --quiet --filter=blob:none --no-checkout "$JOB_REPO" src && ' + checkout
+
+        def clone() -> tuple[int, bool]:
+            """Clone, and again after a pause when the network failed: the caches are restored, and a new machine
+            would cost that once more. What the job got wrong (no such repository or revision, no access) fails at once."""
+            stalled = {"GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "60"}     # a transfer that stands still for a minute has failed
+            for attempt, pause in enumerate((*CLONE_PAUSES, None), 1):
+                said: list[str] = []
+                code, stopped = shell(clone_line(), work, environment | stalled, time_cap.end, say=lambda line: (said.append(line), show(line)))
+                if code == 0 or stopped or OWN_FAULT.search("".join(said)) or not NETWORK_FAULT.search("".join(said)):
+                    return code, stopped
+                end = time_cap.end()
+                if pause is None or (end is not None and time.monotonic() + pause > end):
+                    result["infrastructure"] = True     # not the job's failure: --retry applies
+                    print(f"[job] clone: the network failed in {attempt} of {attempt} tries: this is not the job's own failure", flush=True)
+                    return code, False
+                print(f"[job] clone: the network failed (try {attempt} of {len(CLONE_PAUSES) + 1}); again in {pause:g} s", flush=True)
+                time.sleep(pause)
         environment.update(JOB_REPO=spec["repo"], JOB_REV=spec.get("rev") or "")
         stages.append(("clone", clone, work))
         if spec.get("patch"):
@@ -757,7 +781,9 @@ def main() -> None:
         shown = spec["repo"] + " @ " + (spec.get("rev") or "HEAD") if name == "clone" else what if isinstance(what, str) else spec.get("command", "") if name == "command" else ""
         print(f"[job] {name}: {shown}".rstrip(": "), flush=True)
         started, before = time.monotonic(), resource.getrusage(resource.RUSAGE_CHILDREN)
-        if callable(what):
+        if name == "clone":
+            code, timed_out = what()
+        elif callable(what):
             code = int(what())
         elif name == "command" and spec.get("pack"):
             code, timed_out = shell_pack(spec, what, cwd, environment, time_cap.end, out, result)

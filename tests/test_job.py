@@ -49,7 +49,7 @@ class JobCase(unittest.TestCase):
         cls.root = Path(tempfile.mkdtemp(prefix="job-test-"))
         cls.jobs = cls.root / "jobs"
         cls.env = dict({key: value for key, value in os.environ.items() if not key.startswith("CLAUDE")},       # a person's jobs, also when an agent runs this
-                       JOBS_DIR=str(cls.jobs), JOB_STORAGE="/nonexistent", JOB_REPORT_MAIL="/nonexistent", JOB_PROJECT="tester", JOB_CAP_GRACE="0.05,0.05", JOB_CAP_LOOK="0.5",
+                       JOBS_DIR=str(cls.jobs), JOB_STORAGE="/nonexistent", JOB_REPORT_MAIL="/nonexistent", JOB_PROJECT="tester", JOB_CAP_GRACE="0.05,0.05", JOB_CAP_LOOK="0.5", JOB_CLONE_PAUSES="0.2,0.2",
                        PATH=f"{Path.home()}/.local/bin:{os.environ['PATH']}", XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
         cls.repo = make_repository(cls.root)
 
@@ -351,9 +351,70 @@ class Repositories(JobCase):
         self.assertEqual(self.checked_out("--rev", self.repo["first"][:10])[1], self.repo["first"])
         self.assertEqual(self.checked_out("--rev", self.repo["side"])[1], self.repo["side"])
 
-    def test_an_unknown_revision_fails_in_the_clone(self):
-        state, _ = self.checked_out("--rev", "0" * 40)
-        self.assertEqual(state["failed_stage"], "clone")
+    def test_an_unknown_revision_fails_in_the_clone_at_once(self):
+        run_id, state = self.run_job("--retry", "--repo", self.repo["url"], "--rev", "0" * 40, "--", "true")
+        self.assertEqual((state["id"], state["failed_stage"]), (run_id, "clone"))
+        self.assertNotIn("infrastructure", state)
+        self.assertNotIn("the network failed", self.log(run_id))
+
+    def host_answering(self, status: int) -> str:
+        """The address of a git host that answers every request with that status."""
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, *arguments):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/r.git"
+
+    def test_a_clone_the_network_fails_is_tried_again_and_is_not_the_jobs_failure(self):
+        run_id = self.submit("--retry", "--repo", self.host_answering(503), "--", "true")
+        state = self.wait(run_id)
+        self.assertEqual((state["id"], state["state"], state["failed_stage"], state["infrastructure"]), (run_id + "-r1", "failed", "clone", True))
+        first = self.events(run_id)[-1]
+        self.assertEqual((first["infrastructure"], first["retried_as"], first["exit_code"]), (True, run_id + "-r1", 128))
+        self.assertIn("network failed in stage clone", first["note"])
+        log = self.log(run_id)
+        self.assertIn("the network failed (try 1 of 3)", log)
+        self.assertIn("the network failed (try 2 of 3)", log)
+        self.assertIn("the network failed in 3 of 3 tries", log)
+        self.assertNotIn("retried_as", state)           # once
+
+    def test_a_repository_that_is_not_there_or_not_allowed_fails_at_once(self):
+        for status in (404, 403):
+            run_id, state = self.run_job("--retry", "--repo", self.host_answering(status), "--", "true")
+            self.assertEqual((state["id"], state["failed_stage"]), (run_id, "clone"), status)
+            self.assertNotIn("infrastructure", state)
+            self.assertNotIn("the network failed", self.log(run_id))
+
+    def test_a_clone_that_failed_half_way_goes_on_from_what_it_has(self):
+        tools = self.root / "tools-half"
+        tools.mkdir()
+        real = shutil.which("git")
+        # The first checkout finds nothing, and the fetch it then asks for is lost to the network, once.
+        (tools / "git").write_text(f"""#!/bin/bash
+case " $* " in
+  *" checkout "*) [ -e {tools}/checkout ] || {{ touch {tools}/checkout; exit 1; }} ;;
+  *" fetch "*) [ -e {tools}/fetch ] || {{ touch {tools}/fetch; echo "fatal: unable to access 'x': SSL connection timeout" >&2; exit 128; }} ;;
+esac
+exec {real} "$@"
+""")
+        (tools / "git").chmod(0o755)
+        plain = self.env
+        self.env = dict(plain, PATH=f"{tools}:{plain['PATH']}")
+        try:
+            run_id, state = self.run_job("--repo", self.repo["url"], "--rev", self.repo["side"], "--", "cat tracked.txt")
+        finally:
+            self.env = plain
+        self.assertEqual(state["state"], "finished", self.log(run_id))
+        self.assertEqual(self.result(run_id)["rev"], self.repo["side"])
+        self.assertIn("the network failed (try 1 of 3)", self.log(run_id))
+        self.assertNotIn("infrastructure", state)
 
     def test_a_patch_is_applied_and_its_hash_recorded(self):
         work = self.repo["work"]
