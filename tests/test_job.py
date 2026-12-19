@@ -657,6 +657,14 @@ class Arrays(JobCase):
         verdict = self.verdict(array_id)
         self.assertEqual((verdict["state"], len(verdict["failed"]), verdict["runs"]), ("failed", 3, 1))
 
+    def test_a_shared_queue_whose_clone_the_network_fails_gets_other_runtimes_but_not_for_ever(self):
+        array_id = self.submit("--array", "3", "--pack", "1", "--workers", "1", "--repo", Repositories.host_answering(self, 503), "--", "true")
+        verdict = self.verdict(array_id)
+        self.assertEqual((verdict["state"], len(verdict["failed"]), verdict["runs"]), ("failed", 3, 3), verdict)
+        tasks = json.loads(self.job("status", array_id, "--tasks", "--json").stdout)
+        self.assertNotIn("lost while", json.dumps(tasks))           # no task was begun, so none was lost
+        self.assertIn("network failed in stage clone", json.dumps(tasks))
+
     def test_cancelling_a_shared_queue_ends_it(self):
         array_id = self.submit("--array", "5", "--pack", "1", "--workers", "2", "--", "sleep 300")
         time.sleep(5)

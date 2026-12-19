@@ -148,8 +148,8 @@ not its own: the runtime or a transfer was lost, or the network failed in the
 clone. A failing command, a time cap and a refused allocation are never retried.
 
 A clone that the network fails (a timeout, a reset connection, a server error)
-is tried again on the same runtime, four times in all with pauses of 10, 30 and
-60 s. If it still fails, the job's event says "infrastructure". A repository or a
+is tried again on the same runtime, three times in all with pauses of 15 and
+45 s. If it still fails, the job's event says "infrastructure". A repository or a
 revision that is not there, and one the runtime may not read, fail at once.
 
 `--checkpoint MINUTES` copies $JOB_OUT to the bucket at that interval while the

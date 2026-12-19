@@ -38,7 +38,7 @@ CHUNK = 64 << 20         # a cache kept on the node travels in pieces: one large
 TIMED_OUT = 124          # the exit code `timeout` uses, for a job stopped by its time cap
 WRONG_MACHINE = 75       # EX_TEMPFAIL: the machine is not the kind the job required
 CAP_LOOK = float(os.environ.get("JOB_CAP_LOOK", 10))          # seconds between looks for a raised time cap
-CLONE_PAUSES = [float(each) for each in os.environ.get("JOB_CLONE_PAUSES", "10,30,60").split(",") if each]      # seconds before each further try of a clone the network failed
+CLONE_PAUSES = [float(each) for each in os.environ.get("JOB_CLONE_PAUSES", "15,45").split(",") if each]      # seconds before each further try of a clone the network failed
 # What git says when the network or the host failed, and what it says when the job asked for something that is not
 # there or not allowed: the second is never tried again, whatever else is said with it.
 NETWORK_FAULT = re.compile(r"unable to access|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly|[Cc]onnection (reset|timed out|refused|closed)"
@@ -742,10 +742,9 @@ def main() -> None:
         def clone() -> tuple[int, bool]:
             """Clone, and again after a pause when the network failed: the caches are restored, and a new machine
             would cost that once more. What the job got wrong (no such repository or revision, no access) fails at once."""
-            stalled = {"GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "60"}     # a transfer that stands still for a minute has failed
             for attempt, pause in enumerate((*CLONE_PAUSES, None), 1):
                 said: list[str] = []
-                code, stopped = shell(clone_line(), work, environment | stalled, time_cap.end, say=lambda line: (said.append(line), show(line)))
+                code, stopped = shell(clone_line(), work, environment, time_cap.end, say=lambda line: (said.append(line), show(line)))
                 if code == 0 or stopped or OWN_FAULT.search("".join(said)) or not NETWORK_FAULT.search("".join(said)):
                     return code, stopped
                 end = time_cap.end()

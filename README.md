@@ -53,7 +53,7 @@ computation runs elsewhere (Colab runtimes, GCE workers).
     output to the bucket while the job runs, so that a lost runtime leaves
     what it had written.
   - A clone that the network fails (a timeout, a reset connection, a server
-    error) is tried again on the same runtime, four times in all; if it still
+    error) is tried again on the same runtime, three times in all; if it still
     fails the job's failure is marked `infrastructure`, and `--retry` applies. A
     missing repository or revision, and a refused one, fail at once.
   - `--require-cpu PATTERN` ends a job at once on a runtime with another
